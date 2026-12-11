@@ -100,3 +100,99 @@ func TestSanitizeJSONStrings_NoOpOnValid(t *testing.T) {
 		t.Fatalf("changed valid json: %q -> %q", in, out)
 	}
 }
+
+// LLM 常在中文文本里直接写 "交付中" 这类强调引号而不转义，
+// 会被判成字符串提前结束（invalid character ... after object key:value pair）。
+func TestRepairJSONBareQuotes(t *testing.T) {
+	cases := []struct {
+		name        string
+		in          string
+		want        string
+		wantChanged bool
+		wantParse   bool
+	}{
+		{
+			name:      "合法 JSON 无操作",
+			in:        `{"task":"已脱离\"交付中\"状态"}`,
+			want:      `{"task":"已脱离\"交付中\"状态"}`,
+			wantParse: true,
+		},
+		{
+			name:        "中文强调引号",
+			in:          `{"task":"确认界面是否已脱离"交付中"状态"}`,
+			want:        `{"task":"确认界面是否已脱离\"交付中\"状态"}`,
+			wantChanged: true,
+			wantParse:   true,
+		},
+		{
+			name:        "连续引号",
+			in:          `{"task":"他说"你好""}`,
+			want:        `{"task":"他说\"你好\""}`,
+			wantChanged: true,
+			wantParse:   true,
+		},
+		{
+			name:      "结构字符不被误改",
+			in:        `{"nodes":[{"id":"n1"},{"id":"n2"}],"ok":true}`,
+			want:      `{"nodes":[{"id":"n1"},{"id":"n2"}],"ok":true}`,
+			wantParse: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, changed := RepairJSONBareQuotes(tc.in)
+			if changed != tc.wantChanged {
+				t.Errorf("changed = %v, want %v", changed, tc.wantChanged)
+			}
+			if got != tc.want {
+				t.Errorf("repaired = %q, want %q", got, tc.want)
+			}
+			var v map[string]any
+			if err := json.Unmarshal([]byte(got), &v); (err == nil) != tc.wantParse {
+				t.Errorf("parse ok = %v, want %v (err=%v)", err == nil, tc.wantParse, err)
+			}
+		})
+	}
+}
+
+func TestExtractJSON_RepairsBareQuotes(t *testing.T) {
+	cases := []struct{ name, raw, want string }{
+		{
+			name: "中文强调引号",
+			raw:  `{"task":"确认界面是否已脱离"交付中"状态"}`,
+			want: `确认界面是否已脱离"交付中"状态`,
+		},
+		{
+			name: "裸引号加裸换行",
+			raw:  "{\"task\":\"第一行\"交付中\"\n第二行\"}",
+			want: "第一行\"交付中\"\n第二行",
+		},
+		{
+			name: "说明文字包裹",
+			raw:  "决策如下：\n" + `{"task":"确认"交付中"状态"}` + "\n以上。",
+			want: `确认"交付中"状态`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var out struct {
+				Task string `json:"task"`
+			}
+			if err := ExtractJSON(tc.raw, &out); err != nil {
+				t.Fatalf("ExtractJSON failed: %v", err)
+			}
+			if out.Task != tc.want {
+				t.Errorf("task = %q, want %q", out.Task, tc.want)
+			}
+		})
+	}
+}
+
+func TestExtractJSON_StillRejectsGarbage(t *testing.T) {
+	var out struct {
+		Task string `json:"task"`
+	}
+	if err := ExtractJSON(`这不是 JSON 而且说想发帖`, &out); err == nil {
+		t.Fatal("unrepairable input must still fail")
+	}
+}

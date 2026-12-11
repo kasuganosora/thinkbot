@@ -695,3 +695,42 @@ func TestExecute_SuppressedPostingSkipsIdleWake(t *testing.T) {
 		t.Fatalf("a real signal must still wake the bot, calls=%d", runner.calls)
 	}
 }
+
+// LLM 在中文笔记里写未转义的强调引号时，整轮决策曾因 JSON 解析失败被降级
+// silent，note 内容彻底丢失。容错后必须照常落笔记，且内容一字不差。
+func TestExecute_DecisionNoteWithBareQuotes(t *testing.T) {
+	want := `跟进：确认批次 X 是否已脱离"交付中"状态，并核对修复是否上线`
+	runner := &fakeRunner{llmText: `{"decision":"note","channel":"","conversation_id":"","content":"跟进：确认批次 X 是否已脱离"交付中"状态，并核对修复是否上线","reason":"事项未闭环"}`}
+	var saved string
+	e, store := newTestExecutor(t, Config{Enabled: true, Interval: 30, AllowPost: true}, runner, nil)
+	e.noteSaver = func(_ context.Context, content string) error {
+		saved = content
+		return nil
+	}
+	if _, err := e.Execute(context.Background(), nil); err != nil {
+		t.Fatalf("execute: %v", err)
+	}
+	if saved != want {
+		t.Errorf("noteSaver content = %q, want %q", saved, want)
+	}
+	if got := lastLog(t, store).Status; got != StatusNote {
+		t.Errorf("status = %q, want %q", got, StatusNote)
+	}
+}
+
+// 容错只修字符串字面量，不放宽「post 目标必须在可发列表内」的安全闸门。
+func TestExecute_BareQuotesPostToUnknownTargetStillSilent(t *testing.T) {
+	runner := &fakeRunner{llmText: `{"decision":"post","channel":"discord","content":"转发"交付中"状态"}`}
+	var posted string
+	e, store := newTestExecutor(t, Config{Enabled: true, Interval: 30, AllowPost: true}, runner, nil,
+		withSingleTarget(&posted))
+	if _, err := e.Execute(context.Background(), nil); err != nil {
+		t.Fatalf("execute: %v", err)
+	}
+	if got := lastLog(t, store).Status; got != StatusSilent {
+		t.Errorf("status = %q, want %q", got, StatusSilent)
+	}
+	if posted != "" {
+		t.Errorf("must NOT post to unknown target, got %q", posted)
+	}
+}

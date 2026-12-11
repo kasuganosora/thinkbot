@@ -14,6 +14,7 @@ import (
 	"github.com/kasuganosora/thinkbot/agent/core"
 	"github.com/kasuganosora/thinkbot/cron"
 	"github.com/kasuganosora/thinkbot/llm"
+	"github.com/kasuganosora/thinkbot/util/strutil"
 	"github.com/kasuganosora/thinkbot/util/traceid"
 )
 
@@ -607,12 +608,29 @@ func (e *Executor) parseDecision(ctx context.Context, env *core.Envelope, target
 	jsonStr := extractJSON(raw)
 	var d HeartbeatDecision
 	if err := json.Unmarshal([]byte(jsonStr), &d); err != nil {
-		// raw 必须落盘：降级为 silent 意味着这轮心跳不产出任何东西，
-		// 若连原文都不留，LLM 想记的内部笔记（如状态告警）就彻底丢失了。
-		e.logger.Warnw("heartbeat: decision JSON parse failed, downgrade to silent",
-			"err", err, "trace_id", traceID, "raw_len", len(raw),
-			"raw", truncateForLog(raw, 500), "extracted", truncateForLog(jsonStr, 200))
-		return HeartbeatDecision{Decision: DecisionSilent, Reason: "决策 JSON 解析失败，安全降级为静默"}
+		// LLM 常在中文文本里直接写 "交付中" 这类强调引号却不转义，导致整轮
+		// 决策（含 note 笔记、reason）被判非法 JSON 而静默丢弃。只在严格解析
+		// 失败后做一次容错重试：修复结果仍要过 json.Unmarshal，且后续枚举 /
+		// 渠道目标校验照常执行，不会放宽「不误发」的安全边界。
+		repaired := false
+		if fixed, ok := strutil.RepairJSONBareQuotes(jsonStr); ok {
+			var candidate HeartbeatDecision
+			if err2 := json.Unmarshal([]byte(fixed), &candidate); err2 == nil {
+				d = candidate
+				repaired = true
+				e.logger.Infow("heartbeat: decision JSON repaired before parse",
+					"repair", "bare_quotes", "original_err", err.Error(),
+					"trace_id", traceID, "raw_len", len(raw))
+			}
+		}
+		if !repaired {
+			// raw 必须落盘：降级为 silent 意味着这轮心跳不产出任何东西，
+			// 若连原文都不留，LLM 想记的内部笔记（如状态告警）就彻底丢失了。
+			e.logger.Warnw("heartbeat: decision JSON parse failed, downgrade to silent",
+				"err", err, "trace_id", traceID, "raw_len", len(raw),
+				"raw", truncateForLog(raw, 500), "extracted", truncateForLog(jsonStr, 200))
+			return HeartbeatDecision{Decision: DecisionSilent, Reason: "决策 JSON 解析失败，安全降级为静默"}
+		}
 	}
 	// 归一化 decision 枚举（小写、去空）。
 	d.Decision = strings.ToLower(strings.TrimSpace(d.Decision))

@@ -120,14 +120,74 @@ func extractBalanced(s string, open, close byte) (string, bool) {
 	return "", false
 }
 
-// sanitizeJSON 修复 LLM 常见的非法 JSON：字符串字面量内的裸控制字符转义，
+// sanitizeJSON 修复 LLM 常见的非法 JSON：字符串字面量内的裸引号 / 裸控制字符转义，
 // 以及对象 / 数组尾随逗号。对已经是合法 JSON 的输入是无操作，不改变语义。
 func sanitizeJSON(s string) string {
+	// 顺序要紧：先把字符串内裸引号补上转义，sanitizeJSONStrings 才能正确识别
+	// 字符串边界（否则它会把裸引号当成结束引号，后面的控制字符漏转义）。
+	if repaired, ok := RepairJSONBareQuotes(s); ok {
+		s = repaired
+	}
 	s = sanitizeJSONStrings(s)
 	// 删除尾随逗号： ",}" / ",]"
 	re := regexp.MustCompile(`,(\s*[}\]])`)
 	s = re.ReplaceAllString(s, "$1")
 	return s
+}
+
+// RepairJSONBareQuotes 把 JSON 字符串字面量内部未转义的 ASCII 双引号补上反斜杠。
+// LLM 在中文文本里常直接写 "交付中" 这类强调引号，会被 json.Unmarshal 判成
+// 字符串提前结束，报 "invalid character ... after object key:value pair"。
+//
+// 判定依据：合法 JSON 中字符串结束引号之后的第一个非空白字符只能是 , } ] :，
+// 或已是文本末尾；不满足的就是漏转义的引号。按字节扫描，非 ASCII 字节原样写出。
+// 对合法 JSON 无操作（返回的 bool 为 false）；判定不了的形态保持少修，
+// 由调用方 json.Unmarshal 校验后走各自的安全降级，绝不猜测语义。
+func RepairJSONBareQuotes(s string) (string, bool) {
+	var b strings.Builder
+	b.Grow(len(s))
+	inStr := false
+	esc := false
+	changed := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if inStr {
+			if esc {
+				b.WriteByte(c)
+				esc = false
+				continue
+			}
+			if c == '\\' {
+				b.WriteByte(c)
+				esc = true
+				continue
+			}
+			if c == '"' {
+				j := i + 1
+				for j < len(s) && (s[j] == ' ' || s[j] == '\t' || s[j] == '\r' || s[j] == '\n') {
+					j++
+				}
+				if j >= len(s) || strings.IndexByte(",}]:", s[j]) >= 0 {
+					b.WriteByte(c)
+					inStr = false
+					continue
+				}
+				b.WriteString(`\"`)
+				changed = true
+				continue
+			}
+			b.WriteByte(c)
+			continue
+		}
+		if c == '"' {
+			inStr = true
+		}
+		b.WriteByte(c)
+	}
+	if !changed {
+		return s, false
+	}
+	return b.String(), true
 }
 
 // sanitizeJSONStrings 将字符串字面量内部的裸控制字符（换行、回车、制表等）
