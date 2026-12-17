@@ -1008,9 +1008,9 @@ type WorkflowConfig struct {
 	// 默认 180000（3 分钟）。连续性说明见 KeyWorkflowAnalyzerStuckTimeout。
 	AnalyzerStuckTimeoutMS int `json:"analyzerStuckTimeoutMs"`
 
-	// AnalyzerMaxDurationMS 需求分析阶段「整轮总时长上限」（毫秒）。默认 600000（10 分钟）。
-	// 兜底防止 GLM 退化时分析器无限重试把「分析中」拖成数十分钟黑洞；超过该时长分析阶段
-	// 整体失败并给出明确报错，前端可立即看到结果而非一直转圈。
+	// AnalyzerMaxDurationMS is the wall-clock cap for the whole analysis phase,
+	// in milliseconds. Default is 20 minutes. Exploration is also step-capped;
+	// this only stops a phase that still does not finish.
 	AnalyzerMaxDurationMS int `json:"analyzerMaxDurationMs"`
 
 	// GoalMaxIterations 目标模式（闭环循环）的全局最大迭代轮数。默认 5。
@@ -1040,7 +1040,7 @@ func DefaultWorkflowConfig() WorkflowConfig {
 		ScheduleIntervalMS:     200,
 		AnalyzerTemperature:    0.3,
 		AnalyzerStuckTimeoutMS: 180000,
-		AnalyzerMaxDurationMS:  600000,
+		AnalyzerMaxDurationMS:  defaultAnalyzerMaxDurationMS,
 		GoalMaxIterations:      5,
 		DefaultToolProfile:     "full",
 	}
@@ -1074,7 +1074,7 @@ func WorkflowMetaSpecs() []MetaSpec {
 		{Key: KeyWorkflowScheduleInterval, Category: "Workflow", Description: "调度器主循环轮询间隔毫秒（默认 200）"},
 		{Key: KeyWorkflowAnalyzerTemp, Category: "Workflow", Description: "DEPRECATED and ignored. Analyzer sampling follows the model config; temperature -1 omits the field."},
 		{Key: KeyWorkflowAnalyzerStuckTimeout, Category: "Workflow", Description: "需求分析器（流式 LLM）卡死看门狗阈值秒数（默认 180=3 分钟）。连续无 token 超该时长判卡死终止；硬上限=该值×10（subagent.delegateHardTimeoutFactor=10）。靠看门狗判断真卡死，不写死固定超时。"},
-		{Key: KeyWorkflowAnalyzerMaxDuration, Category: "Workflow", Description: "需求分析阶段「整轮总时长上限」毫秒（默认 600000=10 分钟）。兜底防止 GLM 退化时分析器无限重试把「分析中」拖成数十分钟黑洞；超过该时长分析阶段整体失败并明确报错。"},
+		{Key: KeyWorkflowAnalyzerMaxDuration, Category: "Workflow", Description: "需求分析阶段「整轮总时长上限」毫秒（默认 1200000=20 分钟）。分析器探查步数另有上限；该时长只是整段分析的墙钟兜底，超时按超时报错，而不是归因成模型服务不稳定。"},
 		{Key: KeyWorkflowGoalMaxIterations, Category: "Workflow", Description: "目标模式（闭环循环）的全局最大迭代轮数（默认 5）。review 节点在节点级迭代仍不通过时，回退到其 Feedback 目标节点重跑并注入审查意见，形成「工作→审查→修复→审查」循环；达到该上限仍不通过则工作流失败。"},
 	}
 }
@@ -2105,7 +2105,7 @@ func DefaultMap() map[string]string {
 		// 32768 可覆盖复杂需求下的长思考，同时仍远低于模型 128K 上限，不会浪费预算。
 		// 留空/0 时回退到当前模型 ModelDef.MaxTokens（真实能力值，如 glm-5.2=128K）。
 		KeyWorkflowAnalyzerStuckTimeout: "180",
-		KeyWorkflowAnalyzerMaxDuration:  "600000",
+		KeyWorkflowAnalyzerMaxDuration:  fmt.Sprintf("%d", defaultAnalyzerMaxDurationMS),
 		KeyWorkflowGoalMaxIterations:    "5",
 		// Engagement
 		KeyEngagementEnabled:                   "false",

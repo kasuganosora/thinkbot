@@ -104,6 +104,16 @@ type SubAgent struct {
 	// toolSteps 是带工具执行回路时的最大 LLM 步数预算（>0 启用 OrchestrateGenerate/Stream）。
 	// 0 = 使用包默认 defaultSubagentToolSteps。仅当 extraTools 非空时生效。
 	toolSteps int
+	// hardToolSteps is the absolute step ceiling. 0 keeps the historical
+	// unlimited hard cap (HardMaxSteps 0). A positive value stops exploration
+	// even when each step still looks like progress.
+	hardToolSteps int
+	// budgetNudge is injected once, on the last soft step, so the model can
+	// emit its final answer before the hard cap cuts the loop.
+	budgetNudge string
+	// reportToolBudget makes DelegateStream surface a step-guard stop as
+	// *ToolBudgetError instead of a normal empty-or-partial success.
+	reportToolBudget bool
 
 	// skipTools 为 true 时，SubAgentManager.ResolveTools 即使解析到了工具也不注入。
 	// 用于纯 LLM 任务（只需输出 JSON，不需要工具能力），
@@ -269,14 +279,11 @@ func (sa *SubAgent) ChatWithResult(ctx context.Context, text string) (*llm.Gener
 	// 直到模型停止请求工具。子 Agent 因此能像主 Agent 一样使用工作空间。
 	if len(sa.extraTools) > 0 {
 		params := sa.buildParams(msgs)
-		steps := sa.toolSteps
-		if steps <= 0 {
-			steps = defaultSubagentToolSteps
-		}
+		soft, hard := sa.stepBudget()
 		cfg := &llm.OrchestrateConfig{
 			Params:       params,
-			MaxSteps:     steps,
-			HardMaxSteps: 0, // 0 = 自动 = MaxSteps * 3（看门狗兜底）
+			MaxSteps:     soft,
+			HardMaxSteps: hard, // 0 keeps the historical unlimited hard cap
 			// 延迟加载：子 Agent 与主 Agent 共用同一批工具（含可能延迟的
 			// MCP 工具），按需经 tool_search / 直接引用加载完整 schema。
 			ToolDeferral: llm.NewToolDeferral(true),
@@ -294,6 +301,7 @@ func (sa *SubAgent) ChatWithResult(ctx context.Context, text string) (*llm.Gener
 				cfg.OnToolResults = onToolResults
 			}
 		}
+		cfg.PrepareStep = sa.wrapBudgetNudge(cfg.PrepareStep)
 		result, err := llm.OrchestrateGenerate(ctx, sa.provider, cfg)
 		if err != nil {
 			return nil, errs.Wrapf(err, "subagent %q: orchestrated generate failed", sa.name)
@@ -351,14 +359,11 @@ func (sa *SubAgent) Stream(ctx context.Context, text string) (*llm.StreamResult,
 	// 带可执行工具时走多步编排流式回路（自动执行工具）。
 	if len(sa.extraTools) > 0 {
 		params := sa.buildParams(msgs)
-		steps := sa.toolSteps
-		if steps <= 0 {
-			steps = defaultSubagentToolSteps
-		}
+		soft, hard := sa.stepBudget()
 		cfg := &llm.OrchestrateConfig{
 			Params:       params,
-			MaxSteps:     steps,
-			HardMaxSteps: 0, // 0 = 自动 = MaxSteps * 3
+			MaxSteps:     soft,
+			HardMaxSteps: hard, // 0 keeps the historical unlimited hard cap
 			// 延迟加载：子 Agent 与主 Agent 共用同一批工具（含可能延迟的
 			// MCP 工具），按需经 tool_search / 直接引用加载完整 schema。
 			// 与 ChatWithResult 路径保持一致，避免流式下延迟工具暴露完整 schema。
@@ -373,6 +378,7 @@ func (sa *SubAgent) Stream(ctx context.Context, text string) (*llm.StreamResult,
 				cfg.OnToolResults = onToolResults
 			}
 		}
+		cfg.PrepareStep = sa.wrapBudgetNudge(cfg.PrepareStep)
 		result, err := llm.OrchestrateStream(ctx, sa.provider, cfg)
 		if err != nil {
 			return nil, errs.Wrapf(err, "subagent %q: orchestrated stream failed", sa.name)
@@ -541,6 +547,43 @@ func (sa *SubAgent) buildOrchestrateHooks(ctx context.Context) (
 		}
 	}
 	return prepareStep, onToolResults
+}
+
+// stepBudget returns the soft step budget and the hard ceiling.
+// hard == 0 preserves the historical unlimited hard cap.
+func (sa *SubAgent) stepBudget() (soft, hard int) {
+	soft = sa.toolSteps
+	if soft <= 0 {
+		soft = defaultSubagentToolSteps
+	}
+	return soft, sa.hardToolSteps
+}
+
+// wrapBudgetNudge injects budgetNudge once, on the prepare call that
+// corresponds to the last soft step. PrepareStep runs only for step > 0,
+// so the Nth invocation is orchestration step N. The message stays in the
+// history for any steps the hard cap still allows.
+func (sa *SubAgent) wrapBudgetNudge(prepare func(*llm.GenerateParams) *llm.GenerateParams) func(*llm.GenerateParams) *llm.GenerateParams {
+	if sa.budgetNudge == "" || sa.toolSteps <= 1 {
+		return prepare
+	}
+	nudgeAt := sa.toolSteps - 1
+	var seen int
+	return func(p *llm.GenerateParams) *llm.GenerateParams {
+		if prepare != nil {
+			if next := prepare(p); next != nil {
+				p = next
+			}
+		}
+		if p == nil {
+			return nil
+		}
+		seen++
+		if seen == nudgeAt {
+			p.Messages = append(p.Messages, llm.UserMessage(sa.budgetNudge))
+		}
+		return p
+	}
 }
 
 func copyFloat(v *float64) *float64 {

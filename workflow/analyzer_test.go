@@ -248,7 +248,7 @@ func TestAnalyzer_RetryCarriesValidateReason(t *testing.T) {
 // TestAnalyzer_RetryCarriesMissingTagReason 验证：当输出缺失 <result> 标签时，
 // 重试请求里必须带上「用 <result> 包裹」的格式纠正提示。
 func TestAnalyzer_RetryCarriesMissingTagReason(t *testing.T) {
-	prov := &reasonRecordingProvider{responses: []string{testDAGJSON, "<result>" + testDAGJSON + "</result>"}}
+	prov := &reasonRecordingProvider{responses: []string{"I could not decide, here is some prose", "<result>" + testDAGJSON + "</result>"}}
 	saMgr := subagent.NewSubAgentManager(prov, "test-model")
 	a := NewAnalyzer(saMgr, nil, EngineConfig{AnalyzerTemperature: 0.3, AnalyzerMaxTokens: 8192, AnalyzerStuckTimeout: 5 * time.Second}, nil)
 
@@ -273,11 +273,11 @@ func TestAnalyzer_RetryCarriesMissingTagReason(t *testing.T) {
 	}
 }
 
-// TestParseDAGSpec_ResultTag 验证分析器输出包裹在 <result>...</result> 时的解析，
-// 以及缺失/未闭合标签时返回 errNoResultTag（触发「打回重做」）。
+// TestParseDAGSpec_ResultTag covers tagged output, unambiguous bare JSON,
+// and an unclosed tag (still a retry, not a guess).
 func TestParseDAGSpec_ResultTag(t *testing.T) {
-	// 1. 正常：<result> 包裹 + 前置推理文本
-	wrapped := "好的，下面是拆解：\n<result>" + testDAGJSON + "</result>"
+	// 1. Tagged output plus a preamble.
+	wrapped := "plan:\n<result>" + testDAGJSON + "</result>"
 	spec, err := parseDAGSpec(wrapped)
 	if err != nil {
 		t.Fatalf("wrapped parse failed: %v", err)
@@ -286,12 +286,16 @@ func TestParseDAGSpec_ResultTag(t *testing.T) {
 		t.Fatalf("unexpected nodes: %+v", spec.Nodes)
 	}
 
-	// 2. 缺失 <result> 标签（旧式裸 JSON）→ errNoResultTag
-	if _, err := parseDAGSpec(testDAGJSON); !errors.Is(err, errNoResultTag) {
-		t.Fatalf("expected errNoResultTag for bare JSON, got %v", err)
+	// 2. Bare JSON with no tags is accepted.
+	spec, err = parseDAGSpec(testDAGJSON)
+	if err != nil {
+		t.Fatalf("bare JSON parse failed: %v", err)
+	}
+	if len(spec.Nodes) != 1 || spec.Nodes[0].ID != "n1" {
+		t.Fatalf("unexpected bare nodes: %+v", spec.Nodes)
 	}
 
-	// 3. 有开标签无闭标签 → errNoResultTag
+	// 3. An opening tag without a close is not guessed.
 	if _, err := parseDAGSpec("<result>" + testDAGJSON); !errors.Is(err, errNoResultTag) {
 		t.Fatalf("expected errNoResultTag for unclosed tag, got %v", err)
 	}

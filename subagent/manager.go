@@ -261,6 +261,19 @@ const (
 	// 持续产出片段却被 9m 墙钟硬上限强制终止）。需要更激进的绝对兜底可调小此倍数，
 	// 但务必保证 > 正常单节点最大耗时。
 	delegateHardTimeoutFactor = 10
+)
+
+// HardTimeoutFor is the watchdog wall-clock cap for a stuck threshold.
+// Every caller that describes or enforces that cap must use this function
+// so the prompt text and the kill timer cannot drift apart.
+func HardTimeoutFor(stuck time.Duration) time.Duration {
+	if stuck <= 0 {
+		return 0
+	}
+	return stuck * delegateHardTimeoutFactor
+}
+
+const (
 	// delegateWatchdogTick 看门狗轮询间隔（上限）。
 	//
 	// 实际间隔会按卡死阈值收紧为 stuck/2，但不超过此值——默认 stuck=180s 时
@@ -299,7 +312,7 @@ func computeDelegateManyBounds(stuckTimeout, effectiveTimeout time.Duration) (st
 	} else {
 		stuck = stuckTimeout
 	}
-	hard = stuck * delegateHardTimeoutFactor
+	hard = HardTimeoutFor(stuck)
 	if effectiveTimeout > 0 && hard > effectiveTimeout {
 		hard = effectiveTimeout
 	}
@@ -380,12 +393,10 @@ func (m *SubAgentManager) DelegateStream(ctx context.Context, systemPrompt, task
 	_, _, defaultOpts := m.snapshotConfig()
 	allOpts := mergeOptionLists(defaultOpts, systemPrompt, opts...)
 
-	// 注入主 Agent 在子 Agent 场景可用的工具（如有）。
-	// 但若调用方显式要求跳过工具（如 Analyzer 纯 LLM 任务），则不注入，
-	// 避免误走 OrchestrateStream 多步编排循环导致卡死或延迟。
-	//
-	// 未跳过时按 WithToolAllowlist 的白名单收敛（空白名单 = 不过滤），
-	// 使调用方能按任务性质授予最小工具集。
+	// Inject the parent agent's subagent tools unless the caller opted out.
+	// A caller-supplied tool-step budget wins over the manager default so a
+	// planner (the workflow analyzer) can cap exploration without shortening
+	// every node that shares this manager.
 	if !hasSkipTools(opts...) {
 		if resolved, err := m.resolveTools(ctx); err == nil && len(resolved) > 0 {
 			tools, emptied := applyToolAllowlist(resolved, opts)
@@ -395,7 +406,7 @@ func (m *SubAgentManager) DelegateStream(ctx context.Context, systemPrompt, task
 						"allowlist", toolAllowlistFrom(opts...), "available", len(resolved))
 				}
 			}
-			allOpts = append(allOpts, WithTools(tools...), WithToolSteps(m.toolStepsSnapshot()))
+			allOpts = append(allOpts, delegateToolOptions(opts, tools, m.toolStepsSnapshot())...)
 		}
 	}
 
@@ -411,7 +422,7 @@ func (m *SubAgentManager) DelegateStream(ctx context.Context, systemPrompt, task
 	if stuck <= 0 {
 		stuck = defaultDelegateStuckTimeout
 	}
-	hard := stuck * delegateHardTimeoutFactor
+	hard := HardTimeoutFor(stuck)
 
 	return m.streamWithWatchdog(ctx, sa, task, stuck, hard)
 }
@@ -573,6 +584,12 @@ loop:
 	// 交给 heuristic，「全部通过」会被当成审查通过。
 	if err := ctx.Err(); err != nil {
 		return "", errs.Wrapf(err, "subagent stream aborted")
+	}
+	// The caller asked to hear when the step guard, not the model, ended the
+	// turn. Partial text stays on the error so the caller can still salvage a
+	// final answer that landed on the last step.
+	if sa.reportToolBudget && stream.LoopStoppedByGuard {
+		return "", &ToolBudgetError{Reason: stream.LoopStopReason, Text: textBuf.String()}
 	}
 	return textBuf.String(), nil
 }
