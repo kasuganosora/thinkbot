@@ -180,7 +180,7 @@ Review 阶段会区分两类错误，决定重试还是失败迭代：
 | `workflow.schedule_interval_ms` | `200` | 调度器轮询间隔（毫秒） |
 | `workflow.analyzer_temperature` | `0.3` | 已废弃，读取但不生效。分析器温度跟随模型配置（-1 表示不发送该字段） |
 | `workflow.analyzer_stuck_timeout` | `180` | 分析器（流式 LLM）卡死看门狗阈值（秒）。连续无 token 超过该时长判卡死并终止；硬上限 = 该值 × 10（`subagent.delegateHardTimeoutFactor`，派生不写死） |
-| `workflow.analyzer_max_duration_ms` | `600000` | 分析阶段整轮总时长上限（毫秒，即 10 分钟）。兜底防止分析器无限重试把「分析中」拖成黑洞；超时则分析阶段整体失败并报错 |
+| `workflow.analyzer_max_duration_ms` | `1200000` | 分析阶段整轮总时长上限（毫秒，即 20 分钟）。分析器探查步数另有上限；该时长是墙钟兜底，超时按超时报错 |
 | `workflow.goal_max_iterations` | `5` | 目标模式（闭环循环）全局最大迭代轮数；达到上限仍不通过则工作流失败 |
 | `workflow.default_tool_profile` | `full` | 分析器未为节点声明工具档位时使用的默认档位（见「节点工具档位」）。可选 `readonly` / `analysis` / `edit` / `full`。**默认 full 是刻意的**：并行节点改代码是核心能力，一刀切降级会废掉它；配置化是为了日后能在不改码的前提下收紧默认值 |
 

@@ -13,7 +13,6 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/kasuganosora/thinkbot/agent/outbound"
-	"github.com/kasuganosora/thinkbot/llm"
 	"github.com/kasuganosora/thinkbot/secret"
 	"github.com/kasuganosora/thinkbot/util/errs"
 	"github.com/kasuganosora/thinkbot/util/strutil"
@@ -408,10 +407,11 @@ func (m *Manager) analyzeAndRun(ctx context.Context, wf *Workflow, maxParallel i
 	m.metrics.Running.Add(1)
 	defer m.metrics.Running.Add(-1)
 
-	// Phase 1: 分析需求
-	// 分析阶段总时长上限：防止 GLM 退化时分析器反复重试（每次最坏 stuck×10≈30 分钟）
-	// 把「分析中」拖成数十分钟的黑洞。超过该时长整轮分析失败并给出明确报错，
-	// 前端可立即看到结果而非一直转圈。
+	// Phase 1: analyze the requirement.
+	// AnalyzerMaxDuration is the wall-clock backstop for the whole phase.
+	// Exploration is also step-capped inside the analyzer, so one attempt
+	// cannot run an unbounded tool loop. On expiry the error names timeout,
+	// parse failure, or budget exhaustion instead of blaming the model service.
 	analyzeCtx := ctx
 	analyzeCancel := func() {}
 	if m.ec.AnalyzerMaxDuration > 0 {
@@ -452,24 +452,17 @@ func (m *Manager) analyzeAndRun(ctx context.Context, wf *Workflow, maxParallel i
 			m.cleanupRunning(wf.ID)
 			return
 		}
-		// 分析总时长超限：给出更明确的报错，引导用户稍后重试。
-		if analyzeCtx.Err() != nil && m.ec.AnalyzerMaxDuration > 0 {
-			m.logger.Errorw("analysis timed out", "workflow_id", wf.ID,
-				"max_duration", m.ec.AnalyzerMaxDuration.String(), "error", err)
-			wf.Status = WorkflowFailed
-			wf.Error = fmt.Sprintf("需求分析超时（超过 %s），通常由模型服务不稳定导致，请稍后重试", m.ec.AnalyzerMaxDuration)
-			_ = m.repo.Save(wf)
-			m.metrics.Failed.Add(1)
-			m.emitWorkflowEvent(ctx, wf.ID, outbound.EventWorkflowFailed, map[string]any{
-				"error": wf.Error,
-			})
-			m.cleanupRunning(wf.ID)
-			return
+		// Classify the failure. A phase deadline is a timeout, not proof that
+		// the model service is unstable. Parse failures and exploration-budget
+		// exhaustion keep their own sentences.
+		if analyzeCtx.Err() != nil && !isAnalysisTimeout(err) {
+			err = &analysisTimeoutError{limit: m.ec.AnalyzerMaxDuration, cause: err}
 		}
-		safe := llm.SafeErrorText(err)
-		m.logger.Errorw("analysis failed", "workflow_id", wf.ID, "error", safe)
+		msg := analysisFailureMessage(err, m.ec.AnalyzerMaxDuration)
+		m.logger.Errorw("analysis failed", "workflow_id", wf.ID,
+			"max_duration", m.ec.AnalyzerMaxDuration.String(), "error", err, "message", msg)
 		wf.Status = WorkflowFailed
-		wf.Error = fmt.Sprintf("需求分析失败: %s", safe)
+		wf.Error = msg
 		_ = m.repo.Save(wf)
 		m.metrics.Failed.Add(1)
 		m.emitWorkflowEvent(ctx, wf.ID, outbound.EventWorkflowFailed, map[string]any{

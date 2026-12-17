@@ -98,10 +98,21 @@ func NewAnalyzer(saMgr *subagent.SubAgentManager, tp trace.TracerProvider, ec En
 const (
 	maxNodeRetries    = 10
 	maxNodeIterations = 10
+	// analyzerExploreSoftSteps is how many LLM rounds the analyzer may spend
+	// inspecting the workspace before it is told to emit the DAG.
+	analyzerExploreSoftSteps = 6
+	// analyzerExploreHardSteps is the absolute step cap. The rounds between
+	// soft and hard exist so the nudge can still produce the DAG.
+	analyzerExploreHardSteps = 8
 )
 
-// analyzerSystemPrompt 是分析器 SubAgent 的系统提示词。
-const analyzerSystemPrompt = `You are a task decomposition specialist, a planning agent that turns a complex requirement into an executable DAG of sub-tasks.
+// analyzerBudgetNudge is injected on the last soft exploration step.
+const analyzerBudgetNudge = `Exploration budget is nearly exhausted. Stop calling tools now and output the final DAG JSON. A coarse but valid DAG is required; do not inspect further.`
+
+// analyzerSystemPromptTemplate is the analyzer system prompt.
+// Duration and exploration-budget tokens are filled by buildAnalyzerSystemPrompt
+// from the same helpers the watchdog uses, so the text cannot drift.
+const analyzerSystemPromptTemplate = `You are a task decomposition specialist, a planning agent that turns a complex requirement into an executable DAG of sub-tasks.
 
 ## Decomposition Principles
 
@@ -161,9 +172,13 @@ Cases that genuinely require sequencing (only these get dependencies):
 
 You are NOT limited to guessing. You have workspace tools (read files, list directories, search/grep, run read-only commands). **Before decomposing, actually inspect the codebase**: measure how large each module or directory is, count files, look at the structure. Decompose based on what you OBSERVE, not on assumptions — this is exactly how you avoid creating a single node that is far too large to finish.
 
+## Exploration Budget
+
+You may spend at most __EXPLORE_SOFT__ tool rounds inspecting the workspace (absolute cap __EXPLORE_HARD__). When a message says the exploration budget is nearly exhausted, STOP calling tools and emit the DAG immediately. A coarse but valid DAG is better than another inspection pass.
+
 ## Execution Budget (CRITICAL — prevents nodes from being force-killed)
 
-Each sub-task node runs in an isolated SubAgent with a HARD wall-clock cap of about 30 minutes (enforced by the system; exceeding it kills the node with NO output). A node that breaches the cap can NEVER succeed, and retrying it with the same budget only hits the same cap again.
+Each sub-task node runs in an isolated SubAgent with a HARD wall-clock cap of __NODE_HARD_LIMIT__ (enforced by the system; exceeding it kills the node). A node that breaches the cap can NEVER succeed, and retrying it with the same budget only hits the same cap again. Files the node already wrote survive the kill and are listed on the error, but the node itself still fails.
 
 Therefore:
 - If a scope is large — reviewing / analyzing / refactoring an entire big package, a whole top-level directory tree, or hundreds of files in one pass — it will likely breach the cap. **Decompose into finer granules**: one node per module, per sub-directory, or per bounded file set, each small enough to finish comfortably inside the budget.
@@ -171,7 +186,7 @@ Therefore:
 - Keep each node's "task" and "systemPrompt" CONCISE. Verbose nodes bloat the DAG JSON and risk exceeding the output budget.
 
 <example>
-Too large — one node reviewing the whole "agent/" tree will blow the 30-min cap:
+Too large — one node reviewing the whole "agent/" tree will blow the __NODE_HARD_COMPOUND__ cap:
 n1 review agent/   deps: []   ← wrong: scope too large for one node
 Better — split per sub-package, all in parallel:
 n1 review "agent/session/"     deps: []
@@ -249,12 +264,26 @@ specified above.
 
 ## Strict Output Discipline (violations cause a parse failure and a redo)
 
-- Wrap the ENTIRE DAG JSON in <result> and </result> tags. The machine-readable output is ONLY what is inside those tags; anything outside is ignored.
+- Wrap the ENTIRE DAG JSON in <result> and </result> tags. That wrapper is preferred. If you omit it, the reply must be exactly one JSON object (optionally inside a single markdown fence) and must not contain a second JSON value.
 - Inside the tags, output **JSON only**. NEVER append any explanation, preamble, or closing remarks inside the tags.
 - You MAY include a short line of reasoning BEFORE the <result> opening tag, but the JSON itself must be clean.
 - NEVER wrap the inner JSON in a markdown code fence (three backticks).
 - The JSON inside <result>...</result> must start with { and end with }, so it is plain text a JSON parser can consume directly.
-- If you omit the <result> tags, the system cannot parse your output and will ask you to redo it.`
+- Prefer the <result> tags. A single bare JSON object, or one markdown fence that contains only that object, is also accepted. Prose with more than one JSON value, or text that is not JSON, is rejected and must be redone.`
+
+// analyzerSystemPrompt is the prompt sent to the analyzer, with the live
+// node hard limit and exploration budget filled in.
+var analyzerSystemPrompt = buildAnalyzerSystemPrompt()
+
+// buildAnalyzerSystemPrompt fills the duration and step-budget tokens.
+func buildAnalyzerSystemPrompt() string {
+	text := analyzerSystemPromptTemplate
+	text = strings.ReplaceAll(text, "__NODE_HARD_LIMIT__", nodeHardLimitPhrase())
+	text = strings.ReplaceAll(text, "__NODE_HARD_COMPOUND__", nodeHardLimitCompound())
+	text = strings.ReplaceAll(text, "__EXPLORE_SOFT__", fmt.Sprintf("%d", analyzerExploreSoftSteps))
+	text = strings.ReplaceAll(text, "__EXPLORE_HARD__", fmt.Sprintf("%d", analyzerExploreHardSteps))
+	return text
+}
 
 // goalModeAnalyzerHint 在目标模式下追加到分析任务末尾，告知模型本次需要
 // 一个可闭环的验收节点。system prompt 是静态的，模型无法从中判断当前请求
@@ -360,6 +389,9 @@ func (a *Analyzer) Analyze(ctx context.Context, requirement string, goalMode boo
 		// 分析阶段被显式终止（如外部调用 Control(terminate) 取消了 bgCtx）：
 		// 立刻返回，不重试、不污染错误信息。上层会据此标记为 terminated 而非 failed。
 		if cerr := ctx.Err(); cerr != nil {
+			if errors.Is(cerr, context.DeadlineExceeded) {
+				return nil, &analysisTimeoutError{limit: a.ec.AnalyzerMaxDuration, cause: lastErr}
+			}
 			return nil, errs.Wrap(cerr, "analysis canceled")
 		}
 
@@ -370,6 +402,9 @@ func (a *Analyzer) Analyze(ctx context.Context, requirement string, goalMode boo
 				"attempt", attempt, "max_attempts", maxAttempts, "backoff", wait.String())
 			select {
 			case <-ctx.Done():
+				if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+					return nil, &analysisTimeoutError{limit: a.ec.AnalyzerMaxDuration, cause: lastErr}
+				}
 				if lastErr == nil {
 					lastErr = ctx.Err()
 				}
@@ -380,12 +415,9 @@ func (a *Analyzer) Analyze(ctx context.Context, requirement string, goalMode boo
 
 		fireProgress(attempt, fmt.Sprintf("正在调用模型分析需求（第 %d/%d 次尝试）", attempt, maxAttempts))
 
-		// 注意：不再传 WithSkipTools()。分析器现在是一个带工具的规划 Agent——
-		// 经 scope 自动排除 workflow/spawn/记忆工具、经 ToolPolicy 排除用户禁用项后，
-		// 它拿到的是「除工作流与禁用项之外的完整工具链」，能用 read/grep/列目录探查代码库规模，
-		// 从而把大范围任务拆成能在 ~30min 硬上限内完成的细颗粒度节点。
-		// 工具回路由 streamWithWatchdog + SetAutoCompact 兜底（见 subagent/manager.go），
-		// 历史上"注入工具会卡死"的顾虑已不成立。
+		// The analyzer is a planning agent with workspace tools. Its exploration
+		// is step-capped (soft + hard) and nudged to emit the DAG before the
+		// phase deadline. Node execution uses a separate, much larger budget.
 		// 组装重试时的纠错提示：固定格式提醒（缺失 <result>）+ 累积的具体失败原因。
 		// 仅在第 2 次及以后附加，且只在确有可反馈内容时附加。
 		effectiveTask := task
@@ -400,14 +432,40 @@ func (a *Analyzer) Analyze(ctx context.Context, requirement string, goalMode boo
 		}
 		// 温度和 top_p 不在这里设置，也不保留。跟随层用钉住的模型配置填上；
 		// 配置为 -1 或没有配置时，字段不会出现在请求里。
-		callCtx, callOpts := a.modelSamplingCall(ctx, maxTok, subagent.WithStuckTimeout(a.ec.AnalyzerStuckTimeout))
+		callCtx, callOpts := a.modelSamplingCall(ctx, maxTok,
+			subagent.WithStuckTimeout(a.ec.AnalyzerStuckTimeout),
+			subagent.WithToolSteps(analyzerExploreSoftSteps),
+			subagent.WithHardToolSteps(analyzerExploreHardSteps),
+			subagent.WithBudgetNudge(analyzerBudgetNudge),
+			subagent.WithReportToolBudget(),
+		)
 		raw, err := a.saMgr.DelegateStream(callCtx, analyzerSystemPrompt, effectiveTask, callOpts...)
 		if err != nil {
+			var budget *subagent.ToolBudgetError
+			if errors.As(err, &budget) {
+				// The last step may already contain the DAG. Keep it when it parses.
+				if _, perr := parseDAGSpec(budget.Text); perr == nil {
+					raw = budget.Text
+					err = nil
+				} else {
+					lastErr = errs.Wrap(fmt.Errorf("%w: %s", errAnalyzerToolBudget, budget.Error()), "analyzer exploration budget exhausted")
+					appendAnalyzerReason(&analyzerRedoReasons,
+						"Your previous attempt used up the exploration tool budget before emitting a parseable DAG. Inspect less and output the DAG JSON earlier.")
+					logger.Warnw("analyzer exploration budget exhausted, will retry",
+						"attempt", attempt, "max_attempts", maxAttempts, "reason", budget.Reason)
+					continue
+				}
+			}
+		}
+		if err != nil {
+			if errors.Is(err, context.DeadlineExceeded) {
+				return nil, &analysisTimeoutError{limit: a.ec.AnalyzerMaxDuration, cause: err}
+			}
 			// 上下文被取消（分析被终止）：不再重试，直接返回清晰错误。
 			if errors.Is(err, context.Canceled) {
 				return nil, errs.Wrap(err, "analysis canceled")
 			}
-			lastErr = errs.Wrap(err, "analyzer LLM call failed")
+			lastErr = errs.Wrap(fmt.Errorf("%w: %w", errAnalyzerModel, err), "analyzer LLM call failed")
 			logger.Warnw("analyzer LLM call failed, will retry",
 				"attempt", attempt, "max_attempts", maxAttempts, "error", err)
 			continue
@@ -424,7 +482,7 @@ func (a *Analyzer) Analyze(ctx context.Context, requirement string, goalMode boo
 		// 解析 JSON（支持 <result> 包裹、markdown 包裹与混合文本容错提取）
 		spec, perr := parseDAGSpec(raw)
 		if perr != nil {
-			lastErr = errs.Wrapf(perr, "failed to parse analyzer output")
+			lastErr = errs.Wrap(fmt.Errorf("%w: %v", errAnalyzerParse, perr), "failed to parse analyzer output")
 			// 按失败类型把【具体原因】累积进重试提示，下一轮让模型知道错在哪、怎么改：
 			if errors.Is(perr, errNoResultTag) {
 				// 缺失 <result> 标签：固定格式提醒（持久，不随次数叠加）。
@@ -539,9 +597,85 @@ func (a *Analyzer) Analyze(ctx context.Context, requirement string, goalMode boo
 	return nil, lastErr
 }
 
-// errNoResultTag 表示 LLM 输出缺少 <result>...</result> 包裹标签。
-// 这是明确的格式违规，应触发上层重试（打回重做），而非当作截断静默吞掉。
+// errNoResultTag means the output has neither a closed <result> pair nor one
+// unambiguous JSON value. The analyzer retries with a format hint.
 var errNoResultTag = errors.New("analyzer output missing <result>...</result> tags")
+
+// Failure classes surfaced to the workflow manager. They are distinct so a
+// phase deadline is not reported as an unstable model service.
+var (
+	errAnalyzerParse      = errors.New("analyzer output unparsable")
+	errAnalyzerToolBudget = errors.New("analyzer tool budget exhausted")
+	errAnalyzerModel      = errors.New("analyzer model call failed")
+)
+
+// analysisTimeoutError is the analysis-phase wall-clock deadline.
+// cause is the last underlying failure, when one was already known.
+type analysisTimeoutError struct {
+	limit time.Duration
+	cause error
+}
+
+func (e *analysisTimeoutError) Error() string {
+	if e == nil {
+		return "analysis timed out"
+	}
+	if e.cause != nil {
+		return fmt.Sprintf("analysis timed out after %s: %v", e.limit, e.cause)
+	}
+	return fmt.Sprintf("analysis timed out after %s", e.limit)
+}
+
+func (e *analysisTimeoutError) Unwrap() error { return e.cause }
+
+func isAnalysisTimeout(err error) bool {
+	var te *analysisTimeoutError
+	return errors.As(err, &te) || errors.Is(err, context.DeadlineExceeded)
+}
+
+// analysisFailureMessage is the user-facing analysis error.
+// It separates a phase timeout, a parse failure, exploration-budget
+// exhaustion, and an upstream model error.
+func analysisFailureMessage(err error, limit time.Duration) string {
+	if err == nil {
+		return "需求分析失败"
+	}
+	timeout := isAnalysisTimeout(err)
+	switch {
+	case timeout && errors.Is(err, errAnalyzerToolBudget):
+		return fmt.Sprintf("需求分析超时（超过 %s）：探查步数预算已用尽，模型尚未输出可解析的 DAG", limitLabel(limit))
+	case timeout && errors.Is(err, errAnalyzerParse):
+		return fmt.Sprintf("需求分析超时（超过 %s）：模型输出无法解析为 DAG", limitLabel(limit))
+	case timeout:
+		return fmt.Sprintf("需求分析超时（超过 %s）。分析阶段未在时限内完成，请稍后重试", limitLabel(limit))
+	case errors.Is(err, errAnalyzerToolBudget):
+		return "需求分析失败: 探查步数预算已用尽，模型没有在步数上限内输出可解析的 DAG"
+	case errors.Is(err, errAnalyzerParse):
+		return "需求分析失败: 模型输出无法解析为 DAG"
+	case errors.Is(err, errAnalyzerModel):
+		// SafeErrorText prefers a structured LLMError. Its text is the
+		// sanitized provider diagnostic (status, param, type) and does not
+		// include upstream free text or secrets.
+		detail := llm.SafeErrorText(err)
+		if detail == "" || detail == "request failed" || detail == "analyzer LLM call failed" {
+			detail = "模型调用失败"
+		}
+		return "需求分析失败: 模型调用出错（" + detail + "）"
+	default:
+		detail := llm.SafeErrorText(err)
+		if detail == "" {
+			detail = "未知错误"
+		}
+		return "需求分析失败: " + detail
+	}
+}
+
+func limitLabel(limit time.Duration) string {
+	if limit <= 0 {
+		return "时限"
+	}
+	return limit.String()
+}
 
 // extractResultTag 从文本中提取最后一个 <result>...</result> 包裹的内容。
 // 取最后一个闭合对（最可能是最终答案），避免把中间推理步骤里的标签误当作结果。
@@ -562,19 +696,163 @@ func extractResultTag(s string) (string, bool) {
 	return inner, true
 }
 
-// parseDAGSpec 解析 LLM 返回的 JSON 为 dagSpec。
-// 支持容错：先提取 <result> 包裹、再提取 JSON 块、清理 markdown 包裹、
-// 截断恢复（从被截断的数组中提取所有完整节点对象，丢弃不完整的尾部）。
-func parseDAGSpec(raw string) (*dagSpec, error) {
+// modelJSONPayload isolates the JSON text a model meant to return.
+// A closed <result> pair wins. When the tags are absent, only one
+// unambiguous JSON value is accepted (the whole reply, one markdown fence,
+// or exactly one top-level object/array with no second brace outside it).
+// An opening tag without a close is treated as truncated and is not guessed.
+func modelJSONPayload(raw string) (string, error) {
 	raw = strings.TrimSpace(raw)
-
-	// 提取 <result>...</result> 包裹的 DAG JSON。分析器被要求把机器可读结果
-	// 放在该标签内；缺失标签说明模型未遵守输出约束，返回明确错误让上层重试。
-	if inner, ok := extractResultTag(raw); ok {
-		raw = strings.TrimSpace(inner)
-	} else {
-		return nil, errNoResultTag
+	if raw == "" {
+		return "", errNoResultTag
 	}
+	if inner, ok := extractResultTag(raw); ok {
+		return strings.TrimSpace(inner), nil
+	}
+	if strings.Contains(strings.ToLower(raw), "<result>") {
+		return "", errNoResultTag
+	}
+	if body, ok := unambiguousJSONPayload(raw); ok {
+		return body, nil
+	}
+	return "", errNoResultTag
+}
+
+// unambiguousJSONPayload accepts raw only when it contains exactly one
+// top-level JSON value and ExtractJSON can parse that value. A second
+// object, or leftover braces, is ambiguous and rejected.
+func unambiguousJSONPayload(raw string) (string, bool) {
+	s := strings.TrimSpace(strings.TrimPrefix(raw, "\ufeff"))
+	if body, ok := unwrapSingleFence(s); ok {
+		s = strings.TrimSpace(body)
+	}
+	spans := topLevelJSONSpans(s)
+	if len(spans) != 1 {
+		return "", false
+	}
+	rest := withoutFirst(s, spans[0])
+	if strings.ContainsAny(rest, "{[") {
+		return "", false
+	}
+	var probe any
+	if err := strutil.ExtractJSON(spans[0], &probe); err != nil {
+		return "", false
+	}
+	return spans[0], true
+}
+
+// ambiguousJSON reports more than one top-level JSON value, including
+// inside a single <result> body or one markdown fence.
+func ambiguousJSON(body string) bool {
+	s := strings.TrimSpace(body)
+	if inner, ok := unwrapSingleFence(s); ok {
+		s = strings.TrimSpace(inner)
+	}
+	return len(topLevelJSONSpans(s)) > 1
+}
+
+func unwrapSingleFence(s string) (string, bool) {
+	s = strings.TrimSpace(s)
+	if !strings.HasPrefix(s, "```") {
+		return "", false
+	}
+	rest := s[3:]
+	nl := strings.IndexByte(rest, '\n')
+	if nl < 0 {
+		return "", false
+	}
+	rest = rest[nl+1:]
+	end := strings.LastIndex(rest, "```")
+	if end < 0 {
+		return "", false
+	}
+	if strings.TrimSpace(rest[end+3:]) != "" {
+		return "", false
+	}
+	return strings.TrimSpace(rest[:end]), true
+}
+
+func topLevelJSONSpans(s string) []string {
+	var spans []string
+	for i := 0; i < len(s); {
+		c := s[i]
+		if c != '{' && c != '[' {
+			i++
+			continue
+		}
+		close := byte('}')
+		if c == '[' {
+			close = ']'
+		}
+		frag, ok := balancedSpan(s[i:], c, close)
+		if !ok {
+			// An unclosed outer value is truncated, not a second candidate.
+			break
+		}
+		spans = append(spans, frag)
+		i += len(frag)
+	}
+	return spans
+}
+
+func balancedSpan(s string, open, close byte) (string, bool) {
+	if s == "" || s[0] != open {
+		return "", false
+	}
+	depth := 0
+	inStr := false
+	esc := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if inStr {
+			if esc {
+				esc = false
+				continue
+			}
+			if c == '\\' {
+				esc = true
+				continue
+			}
+			if c == '"' {
+				inStr = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inStr = true
+		case open:
+			depth++
+		case close:
+			depth--
+			if depth == 0 {
+				return s[:i+1], true
+			}
+		}
+	}
+	return "", false
+}
+
+func withoutFirst(s, span string) string {
+	i := strings.Index(s, span)
+	if i < 0 {
+		return s
+	}
+	return s[:i] + s[i+len(span):]
+}
+
+// parseDAGSpec parses model output into a dagSpec.
+// It accepts a <result> pair, or one unambiguous bare JSON value or markdown fence, and can recover a truncated node list.
+// More than one top-level JSON value is ambiguous and rejected.
+func parseDAGSpec(raw string) (*dagSpec, error) {
+	body, err := modelJSONPayload(raw)
+	if err != nil {
+		return nil, err
+	}
+	if ambiguousJSON(body) {
+		return nil, errs.New("ambiguous JSON: multiple top-level values")
+	}
+	raw = body
 
 	// 清理 markdown 代码块包裹
 	if strings.HasPrefix(raw, "```") {

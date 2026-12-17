@@ -2,7 +2,6 @@ package workflow
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
@@ -11,6 +10,7 @@ import (
 	"github.com/kasuganosora/thinkbot/llm"
 	"github.com/kasuganosora/thinkbot/subagent"
 	"github.com/kasuganosora/thinkbot/util/errs"
+	"github.com/kasuganosora/thinkbot/util/strutil"
 	"github.com/kasuganosora/thinkbot/util/traceid"
 	"go.uber.org/zap"
 )
@@ -219,7 +219,7 @@ Original Workflow Requirement (for context):
 %s
 
 Requirements:
-1. Split this node into 2-4 smaller sub-nodes with clear dependencies so each sub-node has a bounded scope small enough to finish well within the 120-minute hard cap (split by sub-directory or individual files, not whole module groups).
+1. Split this node into 2-4 smaller sub-nodes with clear dependencies so each sub-node has a bounded scope small enough to finish well within the %s hard cap (split by sub-directory or individual files, not whole module groups).
 2. Use short relative IDs inside the subgraph (e.g. "a", "b", "c"), and reference those relative IDs in internal "dependencies".
 3. Entry sub-node(s) that should inherit the failed node's upstream dependencies MUST list the sentinel "__UP__" in their "dependencies" (do NOT write actual upstream node IDs).
 4. Exit sub-node(s) are rewired to the failed node's downstream dependents automatically — you do not need to touch downstream nodes, but the subgraph itself must form a valid DAG from entry to exit.
@@ -227,7 +227,7 @@ Requirements:
 
 Wrap the final JSON strictly between <result> and </result> in this format:
 {"nodes":[{"id":"a","name":"...","task":"...","dependencies":["__UP__"],"review":false,"reviewPrompt":""}, ...]}`,
-		failedNode.Name, failedNode.Task, hint, wf.Requirement)
+		failedNode.Name, failedNode.Task, hint, wf.Requirement, nodeHardLimitPhrase())
 
 	ctx, maxTok := a.liveCall(ctx)
 	if maxTok <= 0 {
@@ -283,13 +283,12 @@ Wrap the final JSON strictly between <result> and </result> in this format:
 	return nodes, nil
 }
 
-// parseDiagnosis 从诊断 subagent 自由文本输出中提取 JSON 诊断结论。
-// 复用分析器的 <result> 包裹提取 + 容错 JSON 解析。
+// parseDiagnosis extracts a diagnosis with the same <result> / bare-JSON
+// rules as the analyzer and the refine path. Ambiguous output is rejected.
 func parseDiagnosis(raw string) (Diagnosis, bool) {
-	body, ok := extractResultTag(raw)
-	if !ok {
-		// 退化：尝试直接 json.Unmarshal 整段
-		body = raw
+	body, err := modelJSONPayload(raw)
+	if err != nil || ambiguousJSON(body) {
+		return Diagnosis{}, false
 	}
 	body = strings.TrimSpace(body)
 	// 去掉可能的 markdown 代码块包裹
@@ -302,7 +301,7 @@ func parseDiagnosis(raw string) (Diagnosis, bool) {
 		}
 	}
 	var d Diagnosis
-	if err := json.Unmarshal([]byte(body), &d); err != nil {
+	if err := strutil.ExtractJSON(body, &d); err != nil {
 		return Diagnosis{}, false
 	}
 	if d.Category == "" {

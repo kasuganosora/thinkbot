@@ -122,6 +122,33 @@ func WithToolSteps(n int) Option {
 	}
 }
 
+// WithHardToolSteps sets the absolute LLM-step ceiling for one tool loop.
+// Zero leaves the historical behavior (no hard step cap). A positive value
+// stops the loop even while the model keeps making new tool calls.
+func WithHardToolSteps(n int) Option {
+	return func(sa *SubAgent) {
+		if n > 0 {
+			sa.hardToolSteps = n
+		}
+	}
+}
+
+// WithBudgetNudge installs a user message injected once, on the last soft
+// step, telling the model to stop exploring and answer.
+func WithBudgetNudge(text string) Option {
+	return func(sa *SubAgent) {
+		sa.budgetNudge = text
+	}
+}
+
+// WithReportToolBudget makes DelegateStream return *ToolBudgetError when the
+// step guard ends the turn. Partial text is on the error.
+func WithReportToolBudget() Option {
+	return func(sa *SubAgent) {
+		sa.reportToolBudget = true
+	}
+}
+
 // WithResponseFormat 设置响应格式（如 JSON 模式）。
 func WithResponseFormat(format *llm.ResponseFormat) Option {
 	return func(sa *SubAgent) {

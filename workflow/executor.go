@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 
@@ -107,7 +108,30 @@ func (e *Executor) nodeLogger(ctx context.Context, node *DAGNode) *zap.SugaredLo
 // 注意这是分钟量级、远大于 bot 侧 10min 委托超时——前者是失控流兜底，
 // 后者是单次委托的软超时，二者职责不同，不要混为一谈。
 // 注意：**WithCallTimeout 对 DelegateStream 无效**，必须用 WithStuckTimeout。
-const nodeStuckTimeout = 12 * time.Minute
+//
+// nodeStuckTimeout is a var so tests can shorten the watchdog. Production
+// leaves it at 12 minutes. The wall-clock hard cap is subagent.HardTimeoutFor
+// of this value; prompts must read that helper instead of hardcoding a duration.
+var nodeStuckTimeout = 12 * time.Minute
+
+// nodeHardLimitMinutes is the node wall-clock cap in whole minutes.
+func nodeHardLimitMinutes() int {
+	mins := int(subagent.HardTimeoutFor(nodeStuckTimeout) / time.Minute)
+	if mins < 1 {
+		mins = 1
+	}
+	return mins
+}
+
+// nodeHardLimitPhrase is the prose form ("120 minutes") shared by prompts.
+func nodeHardLimitPhrase() string {
+	return fmt.Sprintf("%d minutes", nodeHardLimitMinutes())
+}
+
+// nodeHardLimitCompound is the adjective form ("120-minute").
+func nodeHardLimitCompound() string {
+	return fmt.Sprintf("%d-minute", nodeHardLimitMinutes())
+}
 
 // withNodeContext 为一次节点调用准备 ctx，挂载两类旁路观测设施：
 //
@@ -170,7 +194,7 @@ func (e *Executor) Execute(ctx context.Context, node *DAGNode) (string, error) {
 	e.recordWrittenPaths(node, rec)
 	if err != nil {
 		span.RecordError(err)
-		return "", errs.Wrapf(err, "node %q execution failed", node.ID)
+		return "", annotateHardKill(errs.Wrapf(err, "node %q execution failed", node.ID), node)
 	}
 
 	span.SetAttributes(attribute.Int("result.length", len(result)))
@@ -185,6 +209,48 @@ func (e *Executor) Execute(ctx context.Context, node *DAGNode) (string, error) {
 //
 // 调用方必须确保 node 未被并发读写——节点由单个 goroutine 执行，
 // 故这里不加锁。
+// isWatchdogHardKill reports the subagent watchdog's wall-clock kill.
+// Command-level ceilings use a different sentence and must not match.
+func isWatchdogHardKill(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "超过硬上限") && strings.Contains(msg, "看门狗")
+}
+
+// annotateHardKill appends the paths already recorded for the node when the
+// watchdog hard-kills it. Those files are on disk; the error used to drop them.
+func annotateHardKill(err error, node *DAGNode) error {
+	if err == nil || node == nil || !isWatchdogHardKill(err) {
+		return err
+	}
+	return fmt.Errorf("%w\n%s", err, writtenArtifactSummary(node.WrittenOps))
+}
+
+// writtenArtifactSummary lists recorded write operations in a stable order.
+func writtenArtifactSummary(ops map[string][]string) string {
+	if len(ops) == 0 {
+		return "已记录的写入进度：硬终止前没有落盘的文件写入。"
+	}
+	paths := make([]string, 0, len(ops))
+	total := 0
+	for p, op := range ops {
+		paths = append(paths, p)
+		total += len(op)
+	}
+	sort.Strings(paths)
+	var b strings.Builder
+	fmt.Fprintf(&b, "已记录的写入进度：%d 个路径、%d 次操作（硬终止前已落盘）", len(paths), total)
+	for _, p := range paths {
+		b.WriteString("\n- ")
+		b.WriteString(p)
+		b.WriteString(": ")
+		b.WriteString(strings.Join(ops[p], ", "))
+	}
+	return b.String()
+}
+
 func (e *Executor) recordWrittenPaths(node *DAGNode, rec *writeRecorder) {
 	ops := rec.ops()
 	if len(ops) == 0 {
@@ -246,7 +312,7 @@ func (e *Executor) ExecuteWithFeedback(ctx context.Context, node *DAGNode, prevR
 	e.recordWrittenPaths(node, rec)
 	if err != nil {
 		span.RecordError(err)
-		return "", errs.Wrapf(err, "node %q re-execution failed", node.ID)
+		return "", annotateHardKill(errs.Wrapf(err, "node %q re-execution failed", node.ID), node)
 	}
 
 	span.SetAttributes(attribute.Int("result.length", len(result)))
@@ -320,7 +386,7 @@ func (e *Executor) Review(ctx context.Context, node *DAGNode, product string) (*
 	e.recordWrittenPaths(node, rec)
 	if err != nil {
 		span.RecordError(err)
-		return nil, errs.Wrapf(err, "node %q review failed", node.ID)
+		return nil, annotateHardKill(errs.Wrapf(err, "node %q review failed", node.ID), node)
 	}
 	// 流式层若仍把截止后的半截文本当成功返回，这里拒绝解析。
 	// 半截分析里的「全部通过」会让 heuristic 放行。完整、非 JSON 的回复
