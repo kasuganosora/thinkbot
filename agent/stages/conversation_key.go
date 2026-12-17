@@ -15,6 +15,11 @@ import (
 //  3. "chan:<bot>:<source>:<channel>" — the platform conversation space
 //     (Telegram chat id, Misskey user / timeline, ...).
 //
+// Public listening feeds stay one key here on purpose. Each unaddressed
+// status still shares the feed for compactor and deferred-tool state. L1
+// routing refuses to preempt across those posts, because each one carries
+// its own reply target (see route.Turn).
+//
 // Background (2026-09-26): state used to be keyed by session.id alone, which
 // is never set in production (SessionStage is not in the pipeline), so every
 // turn of a bot shared ONE ToolDeferral and ONE "__default__" compactor: a

@@ -49,6 +49,38 @@ type Run struct {
 	Interrupt chan string
 	Cancel    context.CancelFunc
 	Started   time.Time
+	// Listen is true when this pipeline is one post on a public listening
+	// feed. Another post must not preempt it: the running envelope keeps its
+	// own reply_target, so an injected post would be published under the
+	// wrong status.
+	Listen bool
+	// ReplyTarget is the outbound status or note this pipeline replies to.
+	ReplyTarget string
+}
+
+// Turn is the routing identity of one inbound message.
+// Listen is true for a shared public feed (core.IsSharedFeed). Each status
+// on that feed has its own reply_target and must open its own pipeline.
+type Turn struct {
+	Listen      bool
+	ReplyTarget string
+}
+
+// TurnOf reads the public-feed flag and reply target from an envelope.
+func TurnOf(env *core.Envelope) Turn {
+	if env == nil {
+		return Turn{}
+	}
+	target := ""
+	if env.Message.Metadata != nil {
+		if rt, ok := env.Message.Metadata["reply_target"].(string); ok {
+			target = strings.TrimSpace(rt)
+		}
+	}
+	return Turn{
+		Listen:      core.IsSharedFeed(env.Message.Channel),
+		ReplyTarget: target,
+	}
 }
 
 // Snapshot is the L1 view of a running pipeline: identity and what it is doing.
@@ -203,7 +235,9 @@ func (g *Registry) pruneOpensLocked(key string, now time.Time) {
 
 // Preempt injects text into a running pipeline and gives that pipeline sole
 // ownership of the reply stream. The inbound trace must not also write one.
-func (g *Registry) Preempt(id, key, inboundTrace, text string) error {
+// A public listening post is refused: it has to open its own pipeline so the
+// reply stays on its own reply_target.
+func (g *Registry) Preempt(id, key, inboundTrace, text string, turn Turn) error {
 	text = strings.TrimSpace(text)
 	if text == "" {
 		return fmt.Errorf("empty preempt context")
@@ -216,6 +250,9 @@ func (g *Registry) Preempt(id, key, inboundTrace, text string) error {
 	}
 	if key != "" && run.Key != key {
 		return fmt.Errorf("pipeline %q belongs to another conversation", id)
+	}
+	if reason := listenPreemptBlocked(run, turn); reason != "" {
+		return fmt.Errorf("pipeline %q %s", id, reason)
 	}
 	if run.Interrupt == nil {
 		return fmt.Errorf("pipeline %q cannot accept context", id)
@@ -234,8 +271,21 @@ func (g *Registry) Preempt(id, key, inboundTrace, text string) error {
 	return nil
 }
 
+// listenPreemptBlocked reports why a public listening post must not join a
+// running pipeline. Either side being a public post is enough: the feed key
+// is shared, but the reply target is not.
+func listenPreemptBlocked(run *Run, turn Turn) string {
+	if run == nil || (!run.Listen && !turn.Listen) {
+		return ""
+	}
+	if run.ReplyTarget != "" || turn.ReplyTarget != "" {
+		return fmt.Sprintf("cannot take public post %q into a pipeline replying to %q", turn.ReplyTarget, run.ReplyTarget)
+	}
+	return "cannot take a public listening post; that post keeps its own reply target"
+}
+
 // PreemptLatest injects text into the newest user pipeline in the conversation.
-func (g *Registry) PreemptLatest(key, inboundTrace, text string) (string, error) {
+func (g *Registry) PreemptLatest(key, inboundTrace, text string, turn Turn) (string, error) {
 	g.mu.Lock()
 	var latest *Run
 	for _, run := range g.runs {
@@ -254,7 +304,7 @@ func (g *Registry) PreemptLatest(key, inboundTrace, text string) (string, error)
 	if id == "" {
 		return "", fmt.Errorf("no running pipeline in this conversation")
 	}
-	if err := g.Preempt(id, key, inboundTrace, text); err != nil {
+	if err := g.Preempt(id, key, inboundTrace, text, turn); err != nil {
 		return "", err
 	}
 	return id, nil
@@ -295,6 +345,12 @@ func (g *Registry) OwnsReply(trace string) bool {
 
 // ConversationKey identifies the conversation a turn belongs to.
 // The order matches the execution pipeline: session, chat session, then channel.
+//
+// A public listening feed (core.IsSharedFeed, such as mastodon:timeline or
+// misskey:timeline) has no chat session, so every unaddressed post shares this
+// channel key. The key is the feed-wide pipeline budget. It is not permission
+// to preempt: each status carries its own reply_target, and joining another
+// post's pipeline would publish the reply under the wrong status. See Turn.
 func ConversationKey(env *core.Envelope) string {
 	if env == nil {
 		return ""
