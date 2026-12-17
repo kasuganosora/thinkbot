@@ -234,10 +234,16 @@ func (r *Router) fallback(env *core.Envelope) (d Decision) {
 	defer func() { r.logDecision(env, d, "fallback") }()
 	key := ConversationKey(env)
 	text := strings.TrimSpace(env.Message.Text)
-	if id, err := r.reg.PreemptLatest(key, env.Message.TraceID, text); err == nil {
-		d = Decision{Action: ActionPreempt, Target: id, DropReason: DropReasonPreempt}
-		storeDecision(env, d)
-		return d
+	turn := TurnOf(env)
+	// A public feed post opens its own execution. PreemptLatest would inject
+	// it into whichever status is already running and leave that status's
+	// reply_target on the reply.
+	if !turn.Listen {
+		if id, err := r.reg.PreemptLatest(key, env.Message.TraceID, text, turn); err == nil {
+			d = Decision{Action: ActionPreempt, Target: id, DropReason: DropReasonPreempt}
+			storeDecision(env, d)
+			return d
+		}
 	}
 	if r.reg.AllowOpen(key) {
 		d = Decision{Action: ActionOpen, Intent: IntentTask, Model: ModelDefault}
@@ -261,15 +267,18 @@ func (r *Router) BeginL2(ctx context.Context, env *core.Envelope) func() {
 	if summary == "" {
 		summary = clip(env.Message.InjectContext, summaryLimit)
 	}
+	turn := TurnOf(env)
 	id := r.reg.Add(Run{
-		ID:        env.Message.TraceID,
-		BotID:     env.Message.BotID,
-		Key:       ConversationKey(env),
-		TraceID:   env.Message.TraceID,
-		Summary:   summary,
-		System:    isSystem(env),
-		Interrupt: core.InterruptChannelFromContext(ctx),
-		Cancel:    r.cancelFunc(env),
+		ID:          env.Message.TraceID,
+		BotID:       env.Message.BotID,
+		Key:         ConversationKey(env),
+		TraceID:     env.Message.TraceID,
+		Summary:     summary,
+		System:      isSystem(env),
+		Interrupt:   core.InterruptChannelFromContext(ctx),
+		Cancel:      r.cancelFunc(env),
+		Listen:      turn.Listen,
+		ReplyTarget: turn.ReplyTarget,
 	})
 	return func() { r.reg.Finish(id) }
 }
@@ -410,7 +419,18 @@ func decided(ch *choice) bool {
 	return ch.ok
 }
 
+// listenRoutePrompt is the L1 instruction for one public-feed post.
+// The post is not a turn in a shared chat, so the only legal route is a new
+// pipeline. Preempt and cancel are not offered.
+const listenRoutePrompt = `You route one public listening-feed post. You do not answer it and you do not recall stored notes.
+Call pipeline_open.
+This post is one status on a shared public feed. It is not a follow-up to any other post. Do not continue, correct, or cancel another post's pipeline. The reply for this post stays on this post.
+`
+
 func (s *l1Stage) prompt(env *core.Envelope, key string) (string, string) {
+	if TurnOf(env).Listen {
+		return listenRoutePrompt, strings.TrimSpace(env.Message.Text)
+	}
 	var b strings.Builder
 	b.WriteString("You route one user message. You do not answer it and you do not recall stored notes.\n")
 	b.WriteString("Call exactly one tool.\n")
@@ -439,89 +459,111 @@ func (s *l1Stage) prompt(env *core.Envelope, key string) (string, string) {
 }
 
 func (s *l1Stage) tools(env *core.Envelope, ch *choice, key string) []llm.Tool {
-	schemaID := map[string]any{
+	turn := TurnOf(env)
+	open := s.openTool(env, ch, key, turn)
+	// Public feed posts are not a chat. Offering preempt or cancel would let
+	// one author's status join or stop another author's running pipeline.
+	if turn.Listen {
+		return []llm.Tool{open}
+	}
+	return []llm.Tool{s.preemptTool(env, ch, key, turn), open, s.cancelTool(ch, key)}
+}
+
+func pipelineIDSchema() map[string]any {
+	return map[string]any{
 		"type": "object",
 		"properties": map[string]any{
 			"pipeline_id": map[string]any{"type": "string", "description": "id of a running pipeline"},
 		},
 		"required": []any{"pipeline_id"},
 	}
-	return []llm.Tool{
-		{
-			Name:        ToolPreempt,
-			Description: "Inject this user message into a running execution pipeline and let that pipeline keep the reply stream.",
-			Parameters:  schemaID,
-			Execute: func(ctx *llm.ToolExecContext, input any) (any, error) {
-				id := strArg(input, "pipeline_id")
-				if id == "" {
-					return nil, errString("pipeline_id is required")
-				}
-				if !ch.claim() {
-					return nil, errString("route already chosen")
-				}
-				if err := s.reg.Preempt(id, key, env.Message.TraceID, env.Message.Text); err != nil {
-					ch.undo()
-					return nil, err
-				}
-				ch.set(Decision{Action: ActionPreempt, Target: id, DropReason: DropReasonPreempt})
-				halt(ctx)
-				return map[string]any{"status": "preempted", "pipeline_id": id}, nil
+}
+
+func (s *l1Stage) preemptTool(env *core.Envelope, ch *choice, key string, turn Turn) llm.Tool {
+	return llm.Tool{
+		Name:        ToolPreempt,
+		Description: "Inject this user message into a running execution pipeline and let that pipeline keep the reply stream.",
+		Parameters:  pipelineIDSchema(),
+		Execute: func(ctx *llm.ToolExecContext, input any) (any, error) {
+			id := strArg(input, "pipeline_id")
+			if id == "" {
+				return nil, errString("pipeline_id is required")
+			}
+			if !ch.claim() {
+				return nil, errString("route already chosen")
+			}
+			if err := s.reg.Preempt(id, key, env.Message.TraceID, env.Message.Text, turn); err != nil {
+				ch.undo()
+				return nil, err
+			}
+			ch.set(Decision{Action: ActionPreempt, Target: id, DropReason: DropReasonPreempt})
+			halt(ctx)
+			return map[string]any{"status": "preempted", "pipeline_id": id}, nil
+		},
+	}
+}
+
+func (s *l1Stage) openTool(env *core.Envelope, ch *choice, key string, turn Turn) llm.Tool {
+	return llm.Tool{
+		Name:        ToolOpen,
+		Description: "Open a new execution pipeline for this message. intent is task, progress, followup, or chat. model is default or light.",
+		Parameters: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"intent": map[string]any{"type": "string", "enum": []any{IntentTask, IntentProgress, IntentFollowup, IntentChat}},
+				"model":  map[string]any{"type": "string", "enum": []any{ModelDefault, ModelLight}},
 			},
 		},
-		{
-			Name:        ToolOpen,
-			Description: "Open a new execution pipeline for this message. intent is task, progress, followup, or chat. model is default or light.",
-			Parameters: map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"intent": map[string]any{"type": "string", "enum": []any{IntentTask, IntentProgress, IntentFollowup, IntentChat}},
-					"model":  map[string]any{"type": "string", "enum": []any{ModelDefault, ModelLight}},
-				},
-			},
-			Execute: func(ctx *llm.ToolExecContext, input any) (any, error) {
-				intent, model := normalizeTier(strArg(input, "intent"), strArg(input, "model"))
-				if !ch.claim() {
-					return nil, errString("route already chosen")
-				}
-				if !s.reg.AllowOpen(key) {
-					if id, err := s.reg.PreemptLatest(key, env.Message.TraceID, env.Message.Text); err == nil {
+		Execute: func(ctx *llm.ToolExecContext, input any) (any, error) {
+			intent, model := normalizeTier(strArg(input, "intent"), strArg(input, "model"))
+			if !ch.claim() {
+				return nil, errString("route already chosen")
+			}
+			if !s.reg.AllowOpen(key) {
+				// A full public feed refuses the new post. Preempting it
+				// would publish the reply under another status.
+				if !turn.Listen {
+					if id, err := s.reg.PreemptLatest(key, env.Message.TraceID, env.Message.Text, turn); err == nil {
 						ch.set(Decision{Action: ActionPreempt, Target: id, DropReason: DropReasonPreempt})
 						halt(ctx)
 						return map[string]any{"status": "preempted", "pipeline_id": id, "reason": "pipeline budget"}, nil
 					}
-					ch.set(Decision{Action: ActionRefuse, DropReason: DropReasonRefuse})
-					halt(ctx)
-					return map[string]any{"status": "refused", "reason": "pipeline budget"}, nil
 				}
-				ch.set(Decision{Action: ActionOpen, Intent: intent, Model: model})
-				SetTier(env, intent, model)
-				if intent == IntentProgress {
-					env.Set(KVStatus, formatSnapshots(s.reg.List(env.Message.BotID, key)))
-				}
+				ch.set(Decision{Action: ActionRefuse, DropReason: DropReasonRefuse})
 				halt(ctx)
-				return map[string]any{"status": "opened", "intent": intent, "model": model}, nil
-			},
+				return map[string]any{"status": "refused", "reason": "pipeline budget"}, nil
+			}
+			ch.set(Decision{Action: ActionOpen, Intent: intent, Model: model})
+			SetTier(env, intent, model)
+			if intent == IntentProgress {
+				env.Set(KVStatus, formatSnapshots(s.reg.List(env.Message.BotID, key)))
+			}
+			halt(ctx)
+			return map[string]any{"status": "opened", "intent": intent, "model": model}, nil
 		},
-		{
-			Name:        ToolCancel,
-			Description: "Stop a running execution pipeline. Do not open a replacement.",
-			Parameters:  schemaID,
-			Execute: func(ctx *llm.ToolExecContext, input any) (any, error) {
-				id := strArg(input, "pipeline_id")
-				if id == "" {
-					return nil, errString("pipeline_id is required")
-				}
-				if !ch.claim() {
-					return nil, errString("route already chosen")
-				}
-				if err := s.cancelRun(id, key); err != nil {
-					ch.undo()
-					return nil, err
-				}
-				ch.set(Decision{Action: ActionCancel, Target: id, DropReason: DropReasonCancel})
-				halt(ctx)
-				return map[string]any{"status": "cancelled", "pipeline_id": id}, nil
-			},
+	}
+}
+
+func (s *l1Stage) cancelTool(ch *choice, key string) llm.Tool {
+	return llm.Tool{
+		Name:        ToolCancel,
+		Description: "Stop a running execution pipeline. Do not open a replacement.",
+		Parameters:  pipelineIDSchema(),
+		Execute: func(ctx *llm.ToolExecContext, input any) (any, error) {
+			id := strArg(input, "pipeline_id")
+			if id == "" {
+				return nil, errString("pipeline_id is required")
+			}
+			if !ch.claim() {
+				return nil, errString("route already chosen")
+			}
+			if err := s.cancelRun(id, key); err != nil {
+				ch.undo()
+				return nil, err
+			}
+			ch.set(Decision{Action: ActionCancel, Target: id, DropReason: DropReasonCancel})
+			halt(ctx)
+			return map[string]any{"status": "cancelled", "pipeline_id": id}, nil
 		},
 	}
 }

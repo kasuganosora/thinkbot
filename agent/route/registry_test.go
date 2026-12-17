@@ -20,7 +20,7 @@ func TestPreemptInjectsIntoOwnerAndDoesNotGrantReply(t *testing.T) {
 		Interrupt: ch,
 	})
 
-	if err := g.Preempt("l2-a", "chat:s1", "trace-new", "add the budget table"); err != nil {
+	if err := g.Preempt("l2-a", "chat:s1", "trace-new", "add the budget table", Turn{}); err != nil {
 		t.Fatalf("preempt: %v", err)
 	}
 	select {
@@ -37,8 +37,45 @@ func TestPreemptInjectsIntoOwnerAndDoesNotGrantReply(t *testing.T) {
 	if !g.OwnsReply("trace-owner") {
 		t.Fatal("running pipeline keeps the reply stream")
 	}
-	if err := g.Preempt("l2-a", "chat:other", "trace-x", "nope"); err == nil {
+	if err := g.Preempt("l2-a", "chat:other", "trace-x", "nope", Turn{}); err == nil {
 		t.Fatal("preempt across conversations must fail")
+	}
+}
+
+func TestPreemptRejectsPublicListenPosts(t *testing.T) {
+	core.RegisterListenChannel("mastodon:timeline")
+	g := NewRegistry(Limits{})
+	ch := make(chan string, 1)
+	key := "chan:bot:Mastodon:mastodon:timeline"
+	g.Add(Run{
+		ID: "l2-a", BotID: "bot", Key: key, TraceID: "trace-x",
+		ReplyTarget: "status-x", Listen: true, Interrupt: ch,
+	})
+	if err := g.Preempt("l2-a", key, "trace-y", "post from B", Turn{Listen: true, ReplyTarget: "status-y"}); err == nil {
+		t.Fatal("a different public post must not join the running pipeline")
+	}
+	// The inbound flag alone blocks injection, even when the run was not marked.
+	g.Add(Run{ID: "plain", BotID: "bot", Key: key, TraceID: "trace-p", Interrupt: ch})
+	if err := g.Preempt("plain", key, "trace-y", "post from B", Turn{Listen: true, ReplyTarget: "status-y"}); err == nil {
+		t.Fatal("listen inbound must not preempt an unmarked run on the shared feed key")
+	}
+	// The run flag alone blocks injection when the caller forgets the inbound flag.
+	if err := g.Preempt("l2-a", key, "trace-z", "post from C", Turn{}); err == nil {
+		t.Fatal("a marked public pipeline must not accept another post")
+	}
+	if id, err := g.PreemptLatest(key, "trace-y", "post from B", Turn{Listen: true, ReplyTarget: "status-y"}); err == nil {
+		t.Fatalf("PreemptLatest joined pipeline %s", id)
+	}
+	select {
+	case got := <-ch:
+		t.Fatalf("injected %q", got)
+	default:
+	}
+
+	dm := make(chan string, 1)
+	g.Add(Run{ID: "dm", BotID: "bot", Key: "chat:sess-dm", TraceID: "trace-dm", Interrupt: dm})
+	if err := g.Preempt("dm", "chat:sess-dm", "trace-next", "second thought", Turn{ReplyTarget: "note-b"}); err != nil {
+		t.Fatalf("direct chat preempt: %v", err)
 	}
 }
 

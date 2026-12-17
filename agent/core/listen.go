@@ -57,6 +57,19 @@ func IsListenChannel(channelID string) bool {
 	return listenChannels.registered[channelID]
 }
 
+// IsSharedFeed reports whether posts on channelID share one Message.Channel
+// but each carry their own reply target. Adapter-registered feeds stay shared
+// when the operator turns daily digest off. Scopes that exist only in the
+// memory.listen_scopes override are included too.
+func IsSharedFeed(channelID string) bool {
+	listenChannels.RLock()
+	defer listenChannels.RUnlock()
+	if listenChannels.registered[channelID] {
+		return true
+	}
+	return listenChannels.override != nil && listenChannels.override[channelID]
+}
+
 // ListenChannels returns the effective listen channel IDs.
 func ListenChannels() []string {
 	listenChannels.RLock()

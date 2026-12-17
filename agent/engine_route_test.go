@@ -214,6 +214,90 @@ func TestEngine_L1PreemptDoesNotWriteSecondReply(t *testing.T) {
 	}
 }
 
+// replyTargetStage copies the inbound reply_target onto the outbound action,
+// the same choice llmroute makes when it posts a channel reply.
+type replyTargetStage struct {
+	n int
+}
+
+func (s *replyTargetStage) Name() string { return "reply-target" }
+func (s *replyTargetStage) Process(_ context.Context, env *core.Envelope) (*core.Envelope, error) {
+	s.n++
+	target := env.Message.Channel
+	if env.Message.Metadata != nil {
+		if rt, ok := env.Message.Metadata["reply_target"].(string); ok && rt != "" {
+			target = rt
+		}
+	}
+	env.AddAction(core.Action{
+		Type: core.ActionReply, Channel: target, UserID: env.Message.UserID, Payload: "reply",
+	})
+	return env, nil
+}
+
+func publicTimelineEnv(source, channel, userID, statusID, text, trace string) *core.Envelope {
+	return core.NewEnvelope(core.Message{
+		ID: statusID, BotID: "bot", Source: source, Channel: channel,
+		UserID: userID, Text: text, TraceID: trace,
+		Metadata: map[string]any{"reply_target": statusID},
+	})
+}
+
+// TestEngine_PublicTimelineDoesNotBorrowReplyTarget runs the reported path
+// through the engine: post X is in flight on a shared public feed, post Y
+// arrives, L1 fails closed into fallback. Y must execute on its own and the
+// reply action must address Y's status, not X's.
+func TestEngine_PublicTimelineDoesNotBorrowReplyTarget(t *testing.T) {
+	core.RegisterListenChannel("mastodon:timeline")
+	core.RegisterListenChannel("misskey:timeline")
+	core.RegisterListenChannel("example:timeline")
+	cases := []struct {
+		name, source, channel string
+	}{
+		{"mastodon", "Mastodon", "mastodon:timeline"},
+		{"misskey", "Misskey", "misskey:timeline"},
+		{"synthetic", "Example", "example:timeline"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			prov := &routeScript{reply: func(int) (*llm.GenerateResult, error) {
+				return nil, errors.New("l1 down")
+			}}
+			stage := &replyTargetStage{}
+			eng, disp, r := newRouteEngine(t, prov, stage)
+			owner := publicTimelineEnv(tc.source, tc.channel, "user-a", "status-x", "post from A", "trace-x")
+			ch := make(chan string, 1)
+			r.Registry().Add(route.Run{
+				ID: "trace-x", BotID: "bot", Key: route.ConversationKey(owner),
+				TraceID: "trace-x", Summary: "post from A", Interrupt: ch,
+				Listen: true, ReplyTarget: "status-x",
+			})
+			incoming := publicTimelineEnv(tc.source, tc.channel, "user-b", "status-y", "post from B", "trace-y")
+			if _, _, err := eng.ProcessSync(context.Background(), incoming); err != nil {
+				t.Fatalf("process: %v", err)
+			}
+			select {
+			case got := <-ch:
+				t.Fatalf("post Y preempted post X's pipeline with %q", got)
+			default:
+			}
+			if stage.n != 1 {
+				t.Fatalf("execution runs = %d, want 1 independent run for post Y", stage.n)
+			}
+			if !r.OwnsReply("trace-y") {
+				t.Fatal("post Y lost the reply stream to post X")
+			}
+			got := disp.collected()
+			if len(got) != 1 {
+				t.Fatalf("dispatched = %#v, want one reply", got)
+			}
+			if got[0].Channel != "status-y" || got[0].UserID != "user-b" {
+				t.Fatalf("reply addressed channel=%q user=%q, want status-y / user-b", got[0].Channel, got[0].UserID)
+			}
+		})
+	}
+}
+
 func TestEngine_AdoptedTraceCannotDispatch(t *testing.T) {
 	prov := &routeScript{reply: func(int) (*llm.GenerateResult, error) {
 		t.Fatal("l2 execution must not enter l1")
@@ -225,7 +309,7 @@ func TestEngine_AdoptedTraceCannotDispatch(t *testing.T) {
 	r.Registry().Add(route.Run{
 		ID: "t-owner", BotID: "bot", Key: "chat:s1", TraceID: "t-owner", Interrupt: ch,
 	})
-	if err := r.Registry().Preempt("t-owner", "chat:s1", "t-new", "context"); err != nil {
+	if err := r.Registry().Preempt("t-owner", "chat:s1", "t-new", "context", route.Turn{}); err != nil {
 		t.Fatalf("preempt: %v", err)
 	}
 	env := core.NewEnvelope(core.Message{
