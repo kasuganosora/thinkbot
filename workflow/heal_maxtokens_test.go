@@ -52,7 +52,7 @@ func TestDiagnoseNode_UsesModelDrivenMaxTokens(t *testing.T) {
 	a := NewAnalyzer(saMgr, nil, EngineConfig{AnalyzerMaxTokens: 128000, AnalyzerStuckTimeout: 5 * time.Second}, nil)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	_, _ = a.DiagnoseNode(ctx, &DAGNode{ID: "n1", Name: "n", Task: "t", Error: "boom"}, &Workflow{Requirement: "r"})
+	_, _ = a.DiagnoseNode(ctx, &DAGNode{ID: "n1", Name: "n", Task: "t", Error: "boom"}, &Workflow{Requirement: "r"}, nil)
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if len(p.got) == 0 || p.got[0] != 128000 {
@@ -70,7 +70,7 @@ func TestDiagnoseNode_ReasoningPolicy(t *testing.T) {
 			InternalPolicy: pol, AnalyzerModel: model}, nil)
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
-		_, _ = a.DiagnoseNode(ctx, &DAGNode{ID: "n1", Name: "n", Task: "t", Error: "boom"}, &Workflow{Requirement: "r"})
+		_, _ = a.DiagnoseNode(ctx, &DAGNode{ID: "n1", Name: "n", Task: "t", Error: "boom"}, &Workflow{Requirement: "r"}, nil)
 		p.mu.Lock()
 		defer p.mu.Unlock()
 		if len(p.got) == 0 {

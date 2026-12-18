@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
@@ -185,6 +186,7 @@ func InitWithConfig(cfg Config) error {
 	if len(outputs) == 0 {
 		outputs = buildLegacyOutputs(cfg)
 	}
+	rememberFileOutputs(outputs)
 
 	// --- 共用 EncoderConfig ---
 	baseEncCfg := zapcore.EncoderConfig{
@@ -230,6 +232,59 @@ func InitWithConfig(cfg Config) error {
 	zap.ReplaceGlobals(zl)
 
 	return nil
+}
+
+// configuredLogFiles is the file outputs from the last InitWithConfig call.
+// Console-format files come first because they are the ones a reader tails.
+var (
+	logFileMu          sync.RWMutex
+	configuredLogFiles []string
+)
+
+func rememberFileOutputs(outputs []Output) {
+	var console, other []string
+	for _, out := range outputs {
+		if out.Type != OutputFile {
+			continue
+		}
+		path := logOutputPath(out)
+		if out.Format == FormatConsole {
+			console = append(console, path)
+		} else {
+			other = append(other, path)
+		}
+	}
+	logFileMu.Lock()
+	configuredLogFiles = append(console, other...)
+	logFileMu.Unlock()
+}
+
+func logOutputPath(out Output) string {
+	dir := out.FileDir
+	if dir == "" {
+		dir = "."
+	}
+	name := out.FileName
+	if name == "" {
+		name = "thinkbot"
+	}
+	ext := out.FileExt
+	if ext == "" {
+		ext = ".log"
+	}
+	return filepath.Join(dir, name+ext)
+}
+
+// ActiveLogFile returns the configured application log file.
+// A human-readable console file is preferred. The result is empty when
+// logging was not initialized with a file output; callers must not invent a path.
+func ActiveLogFile() string {
+	logFileMu.RLock()
+	defer logFileMu.RUnlock()
+	if len(configuredLogFiles) == 0 {
+		return ""
+	}
+	return configuredLogFiles[0]
 }
 
 // ============================================================================

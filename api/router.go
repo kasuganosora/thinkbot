@@ -360,9 +360,9 @@ func (s *Server) registerRoutes() {
 			billingGroup.GET("/usage", s.handleBillingUsage)   // 按功能/模型/bot 拆解（看板）
 		}
 
-		// --- 工作流监控（admin，只读 + 恢复 + 节点重试） ---
-		// 工作流的创建和控制由 Agent 通过 task 系列工具完成，
-		// 终止由 session 生命周期信号触发。API 只暴露只读监控和崩溃恢复。
+		// --- Workflow monitoring (read, recover, node retry, and terminate) ---
+		// Agents create workflows through the task tools.
+		// Any signed-in user can POST /workflows/:wfId/terminate to stop a running workflow.
 		// 会话内的工作流进度（status / nodes / 节点重试）由该用户的 Bot 在对话中
 		// 创建，应对【任意已登录用户】可见，不应要求 admin 权限——否则普通成员在
 		// 对话里看不到 workflow 卡片。列表 / 指标 / 崩溃恢复属于运营操作，保留 admin。
@@ -372,6 +372,7 @@ func (s *Server) registerRoutes() {
 			wfRead.GET("/:wfId/nodes", s.handleGetWorkflowNodes)
 			wfRead.POST("/:wfId/nodes/:nodeId/retry", s.handleRetryWorkflowNode)
 			wfRead.POST("/:wfId/continue", s.handleContinueWorkflow)
+			wfRead.POST("/:wfId/terminate", s.handleTerminateWorkflow)
 		}
 
 		// 按会话查最近一条工作流：前端刷新页面后用它恢复工作流卡片

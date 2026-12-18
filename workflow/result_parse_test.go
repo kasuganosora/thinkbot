@@ -129,14 +129,14 @@ func TestDiagnoseAndRefine_BareJSONPaths(t *testing.T) {
 
 	diagProv := &staticTextProvider{text: diagJSON}
 	diag := NewAnalyzer(subagent.NewSubAgentManager(diagProv, "test-model"), nil, ec, nil)
-	got, err := diag.DiagnoseNode(ctx, node, wf)
+	got, err := diag.DiagnoseNode(ctx, node, wf, nil)
 	if err != nil || got.Category != "granularity" {
 		t.Fatalf("diagnose bare JSON: %+v err=%v", got, err)
 	}
 
 	ambProv := &staticTextProvider{text: diagJSON + "\n" + otherDiagJSON}
 	amb := NewAnalyzer(subagent.NewSubAgentManager(ambProv, "test-model"), nil, ec, nil)
-	if _, err := amb.DiagnoseNode(ctx, node, wf); err == nil {
+	if _, err := amb.DiagnoseNode(ctx, node, wf, nil); err == nil {
 		t.Fatal("diagnose must reject ambiguous JSON")
 	}
 

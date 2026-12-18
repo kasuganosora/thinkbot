@@ -14,6 +14,7 @@ import (
 	"github.com/kasuganosora/thinkbot/config"
 	"github.com/kasuganosora/thinkbot/llm"
 	"github.com/kasuganosora/thinkbot/subagent"
+	"github.com/kasuganosora/thinkbot/util/log"
 )
 
 // ============================================================================
@@ -84,6 +85,18 @@ type WireConfig struct {
 	// 通常传当前 bot 的 id，使其与主 Agent 共用同一 per-bot 沙箱（同一份仓库/目录）。
 	ToolBotID string
 
+	// LogFilePath is the application log the self-heal diagnosis should read.
+	// Empty uses the path recorded when logging was initialized.
+	LogFilePath string
+
+	// CompactionLimits returns the active model's context window and max output.
+	// Nil falls back to ModelDef. Used as the subagent compactor's limit source.
+	CompactionLimits func(ctx context.Context) (contextLen, outputReserve int)
+
+	// SummaryTarget returns the optional light model for compaction summaries.
+	// Nil, or a nil result, keeps summaries on the main model.
+	SummaryTarget func(ctx context.Context) *llm.CompactionSummaryTarget
+
 	// ToolChannel 内部 SubAgent 解析工具时使用的平台上下文（决定 toolperm 按哪套
 	// 平台规则评估）。为空时默认 "web"——绝大多数 bot 在 web 平台有 `*` 全开规则
 	// （SeedWebDefault 惰性播种），工作空间工具（exec/读/写/列目录等）因此被放开，
@@ -131,6 +144,12 @@ type EngineConfig struct {
 	InternalPolicy *llm.InternalPolicy
 	// AnalyzerModel 分析器 / 自愈诊断所用模型 ID（用于 reasoning_effort 词表映射）。
 	AnalyzerModel string
+	// ReviewTimeout is the wall-clock cap for one review iteration.
+	// 0 uses the built-in default (30 minutes).
+	ReviewTimeout time.Duration
+	// LogFilePath is the application log file shown to the self-heal diagnosis.
+	// Empty means no log file is configured; the prompt must not invent a path.
+	LogFilePath string
 }
 
 // Setup 创建并装配工作流引擎的所有组件。
@@ -173,6 +192,10 @@ func Setup(cfg WireConfig) (*Manager, *subagent.SubAgentManager) {
 	ec.InternalPolicy = cfg.InternalPolicy
 	ec.AnalyzerModel = cfg.Model
 	ec.BindLiveModel = cfg.BindLiveModel
+	ec.LogFilePath = cfg.LogFilePath
+	if ec.LogFilePath == "" {
+		ec.LogFilePath = log.ActiveLogFile()
+	}
 
 	// 1. SubAgent 管理器
 	// 默认输出上限跟随当前模型配置（如 glm-5.2=128K）；analyzer 显式传的 cap 会覆盖此默认。
@@ -192,10 +215,15 @@ func Setup(cfg WireConfig) (*Manager, *subagent.SubAgentManager) {
 	// 线上出现 30 次 elapsed=120.000s 的硬超时。超时预算与「有没有工具」无关。
 	saMgr.SetDefaultToolSteps(25)
 	saMgr.SetDelegateTimeout(10 * time.Minute)
-	// 默认开启内部 subagent 上下文压缩：每步前检测 token 溢出并 LLM 摘要旧
-	// 消息，避免审查超大目录时 context 爆炸、被 30min 硬上限看门狗杀掉却零产出。
-	// 压缩失败时自动降级为 prune-only，不影响主流程。
+	// Auto-compact uses the active model's context window and the configured
+	// trigger cap. The package default assumes a 64k window and compacts at
+	// 44k even on large-context models, which busts the prompt cache and
+	// makes exploration re-read files in a loop.
 	saMgr.SetAutoCompact(true)
+	saMgr.SetCompactionFactory(subagentCompactionFactory(cfg))
+	if cfg.SummaryTarget != nil {
+		saMgr.SetSummaryTarget(cfg.SummaryTarget)
+	}
 
 	// 若提供了主 Agent 工具解析器，让 workflow 内部 SubAgent 继承工作空间工具，
 	// 使其能像主 Agent 的 SubAgent 一样读文件、跑命令、改代码（如「审查并修复代码」）。
@@ -304,6 +332,81 @@ func engineConfigFromWorkflowConfig(wc config.WorkflowConfig, modelDef *config.M
 		AnalyzerStuckTimeout: time.Duration(wc.AnalyzerStuckTimeoutMS) * time.Millisecond,
 		AnalyzerMaxDuration:  time.Duration(wc.AnalyzerMaxDurationMS) * time.Millisecond,
 		GoalMaxIterations:    wc.GoalMaxIterations,
+		ReviewTimeout:        time.Duration(wc.ReviewTimeoutMS) * time.Millisecond,
 		DefaultToolProfile:   wc.DefaultToolProfile,
+	}
+}
+
+// subagentCompactionFactory builds an isolated compactor for each workflow subagent.
+// ContextLength and TriggerCap come from the active model and compaction config.
+// MaxCompactions fails a run that keeps summarizing without converging.
+func subagentCompactionFactory(cfg WireConfig) func() *llm.Compactor {
+	return func() *llm.Compactor {
+		contextLen, outputReserve := modelContextLimits(cfg, context.Background())
+		cc := loadCompactionConfig(cfg)
+		c := llm.NewCompactor(subagentCompactionConfig(cc, contextLen, outputReserve))
+		if cfg.Logger != nil {
+			c.SetLogger(cfg.Logger.With("stage", "workflow_subagent_compaction"))
+		}
+		if cfg.InternalPolicy != nil {
+			c.SetInternalPolicy(cfg.InternalPolicy)
+		}
+		c.SetConfigSource(func() llm.CompactionConfig {
+			liveLen, liveOut := modelContextLimits(cfg, context.Background())
+			return subagentCompactionConfig(loadCompactionConfig(cfg), liveLen, liveOut)
+		})
+		if cfg.CompactionLimits != nil {
+			limits := cfg.CompactionLimits
+			c.SetLimitSource(func(ctx context.Context) (int, int) {
+				return limits(ctx)
+			})
+		}
+		return c
+	}
+}
+
+func loadCompactionConfig(cfg WireConfig) config.CompactionConfig {
+	if cfg.Store == nil {
+		return config.DefaultCompactionConfig()
+	}
+	return config.NewBuilder(cfg.Store, cfg.Logger).GetCompactionConfig()
+}
+
+func modelContextLimits(cfg WireConfig, ctx context.Context) (int, int) {
+	if cfg.CompactionLimits != nil {
+		if contextLen, outputReserve := cfg.CompactionLimits(ctx); contextLen > 0 || outputReserve > 0 {
+			return contextLen, outputReserve
+		}
+	}
+	if cfg.ModelDef == nil {
+		return 0, 0
+	}
+	return cfg.ModelDef.ContextLength, cfg.ModelDef.MaxTokens
+}
+
+// subagentCompactionConfig maps stored compaction settings onto the LLM compactor
+// and pins the active model's context window. MaxPerRun <= 0 uses the built-in
+// per-run circuit breaker.
+func subagentCompactionConfig(cc config.CompactionConfig, contextLen, outputReserve int) llm.CompactionConfig {
+	maxRun := cc.MaxPerRun
+	if maxRun <= 0 {
+		maxRun = llm.DefaultMaxCompactionsPerRun
+	}
+	return llm.CompactionConfig{
+		MaxTokens:            cc.MaxTokens,
+		ReservedTokens:       cc.ReservedTokens,
+		TriggerRatio:         cc.TriggerRatio,
+		TriggerCap:           cc.TriggerCap,
+		ReserveRatio:         cc.ReserveRatio,
+		ContextLength:        contextLen,
+		OutputReserve:        outputReserve,
+		TailTokens:           cc.TailTokens,
+		TailTurns:            cc.TailTurns,
+		MinMessagesToCompact: cc.MinMessagesToCompact,
+		SummaryMaxTokens:     cc.SummaryMaxTokens,
+		DisableLightSummary:  !cc.SummaryUseLight,
+		ToolOutputThreshold:  cc.ToolOutputThreshold,
+		Auto:                 cc.Auto,
+		MaxCompactions:       maxRun,
 	}
 }

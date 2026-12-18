@@ -1018,6 +1018,10 @@ type WorkflowConfig struct {
 	// 达到上限仍不通过则工作流失败。0 表示使用代码兜底默认。
 	GoalMaxIterations int `json:"goalMaxIterations"`
 
+	// ReviewTimeoutMS is the wall-clock timeout for one review iteration, in milliseconds.
+	// Default is 30 minutes. 0 uses that default.
+	ReviewTimeoutMS int `json:"reviewTimeoutMs"`
+
 	// DefaultToolProfile 分析器未为节点声明工具档位时使用的默认档位。
 	// 可选值：readonly / analysis / edit / full。默认 "full"（不过滤）。
 	//
@@ -1042,6 +1046,7 @@ func DefaultWorkflowConfig() WorkflowConfig {
 		AnalyzerStuckTimeoutMS: 180000,
 		AnalyzerMaxDurationMS:  defaultAnalyzerMaxDurationMS,
 		GoalMaxIterations:      5,
+		ReviewTimeoutMS:        defaultReviewTimeoutMS,
 		DefaultToolProfile:     "full",
 	}
 }
@@ -1060,6 +1065,7 @@ func (b *Builder) GetWorkflowConfig() WorkflowConfig {
 		AnalyzerStuckTimeoutMS: b.store.GetInt(KeyWorkflowAnalyzerStuckTimeout, d.AnalyzerStuckTimeoutMS),
 		AnalyzerMaxDurationMS:  b.store.GetInt(KeyWorkflowAnalyzerMaxDuration, d.AnalyzerMaxDurationMS),
 		GoalMaxIterations:      b.store.GetInt(KeyWorkflowGoalMaxIterations, d.GoalMaxIterations),
+		ReviewTimeoutMS:        b.store.GetInt(KeyWorkflowReviewTimeoutMS, d.ReviewTimeoutMS),
 	}
 }
 
@@ -1076,6 +1082,7 @@ func WorkflowMetaSpecs() []MetaSpec {
 		{Key: KeyWorkflowAnalyzerStuckTimeout, Category: "Workflow", Description: "需求分析器（流式 LLM）卡死看门狗阈值秒数（默认 180=3 分钟）。连续无 token 超该时长判卡死终止；硬上限=该值×10（subagent.delegateHardTimeoutFactor=10）。靠看门狗判断真卡死，不写死固定超时。"},
 		{Key: KeyWorkflowAnalyzerMaxDuration, Category: "Workflow", Description: "需求分析阶段「整轮总时长上限」毫秒（默认 1200000=20 分钟）。分析器探查步数另有上限；该时长只是整段分析的墙钟兜底，超时按超时报错，而不是归因成模型服务不稳定。"},
 		{Key: KeyWorkflowGoalMaxIterations, Category: "Workflow", Description: "目标模式（闭环循环）的全局最大迭代轮数（默认 5）。review 节点在节点级迭代仍不通过时，回退到其 Feedback 目标节点重跑并注入审查意见，形成「工作→审查→修复→审查」循环；达到该上限仍不通过则工作流失败。"},
+		{Key: KeyWorkflowReviewTimeoutMS, Category: "Workflow", Description: "单次审查迭代的墙钟超时（毫秒，默认 1800000=30 分钟）。审查调用挂起超过该时长即失败并进入现有重试/收尾逻辑，避免节点永久停在 reviewing。"},
 	}
 }
 
@@ -1683,6 +1690,9 @@ type CompactionConfig struct {
 	ToolOutputThreshold int
 	// Auto 是否启用自动压缩。
 	Auto bool
+	// MaxPerRun caps semantic compactions inside one subagent run.
+	// 0 uses the built-in default. This does not cap the main agent's session compactor.
+	MaxPerRun int
 }
 
 // DefaultCompactionConfig 返回会话压缩的默认配置值（对齐 llm.DefaultCompactionConfig 现状）。
@@ -1702,6 +1712,7 @@ func DefaultCompactionConfig() CompactionConfig {
 		SummaryUseLight:      true,
 		ToolOutputThreshold:  500,
 		Auto:                 true,
+		MaxPerRun:            0, // 0 = subagent wiring applies the built-in per-run default
 	}
 }
 
@@ -1721,6 +1732,7 @@ func (b *Builder) GetCompactionConfig() CompactionConfig {
 		SummaryUseLight:      b.store.GetBool(KeyCompactionSummaryUseLight, d.SummaryUseLight),
 		ToolOutputThreshold:  b.store.GetInt(KeyCompactionToolOutputThreshold, d.ToolOutputThreshold),
 		Auto:                 b.store.GetBool(KeyCompactionAuto, d.Auto),
+		MaxPerRun:            b.store.GetInt(KeyCompactionMaxPerRun, d.MaxPerRun),
 	}
 }
 
@@ -1739,6 +1751,7 @@ func CompactionMetaSpecs() []MetaSpec {
 		{Key: KeyCompactionSummaryUseLight, Category: "Compaction", Description: "自动压缩摘要是否优先使用 bot 配置的 Light（快）模型（默认 true）。关闭后摘要始终走主模型。保存后下一轮对话即生效。"},
 		{Key: KeyCompactionToolOutputThreshold, Category: "Compaction", Description: "单个工具输出超过此 token 数（默认 500）在 pruning 阶段被裁剪为占位符。保存后下一轮对话即生效。"},
 		{Key: KeyCompactionAuto, Category: "Compaction", Description: "是否启用自动会话压缩（默认 true）。关闭后仅做工具输出裁剪、不再 LLM 摘要。保存后下一轮对话即生效。"},
+		{Key: KeyCompactionMaxPerRun, Category: "Compaction", Description: "单个子代理一次运行内的语义压缩次数上限（0=内置默认 8）。连续压缩仍无法收敛时直接失败，避免反复摘要、丢上下文、重读文件空转。主会话压缩不受此上限约束。"},
 	}
 }
 
@@ -2107,6 +2120,7 @@ func DefaultMap() map[string]string {
 		KeyWorkflowAnalyzerStuckTimeout: "180",
 		KeyWorkflowAnalyzerMaxDuration:  fmt.Sprintf("%d", defaultAnalyzerMaxDurationMS),
 		KeyWorkflowGoalMaxIterations:    "5",
+		KeyWorkflowReviewTimeoutMS:      fmt.Sprintf("%d", defaultReviewTimeoutMS),
 		// Engagement
 		KeyEngagementEnabled:                   "false",
 		KeyEngagementReplyProbability:          "0.15",
@@ -2177,6 +2191,7 @@ func DefaultMap() map[string]string {
 		KeyCompactionSummaryUseLight:      "true",
 		KeyCompactionToolOutputThreshold:  "500",
 		KeyCompactionAuto:                 "true",
+		KeyCompactionMaxPerRun:            "0",
 		// Notify
 		KeyNotifyEnabled:             "true",
 		KeyNotifyListenAddr:          "",

@@ -141,10 +141,20 @@ type SubAgent struct {
 	// 互相污染（DelegateMany 并发场景下尤其危险）。
 	compactor *llm.Compactor
 
-	// autoCompact 为 true 且未显式 WithCompactor 时，New 自动建一个独立
-	// Compactor（DefaultCompactionConfig）。经 manager 的 defaultOpts 注入，
-	// 让所有委托/派生的 subagent 默认开启压缩，而无需逐个显式传实例。
+	// autoCompact makes New build an isolated Compactor when WithCompactor was
+	// not set. The manager injects it through defaultOpts so every delegated
+	// subagent compacts without an explicit instance.
 	autoCompact bool
+
+	// compactionFactory builds that Compactor with the active model's context
+	// window, trigger cap, logger, and summary policy. Nil uses the package
+	// default plus the per-run compaction cap.
+	compactionFactory func() *llm.Compactor
+
+	// summaryTargetFn optionally selects the light model used for summaries.
+	// Called per orchestration so a model switch is picked up. Nil keeps
+	// summaries on the subagent's own provider.
+	summaryTargetFn func(context.Context) *llm.CompactionSummaryTarget
 
 	// reductionConfig 可选的「工具输出缩减」配置（in-loop 轻量压缩）。
 	// 非空时，每步编排前把超大/过旧的工具结果截断或替换为占位符，按 step 而非
@@ -193,6 +203,23 @@ func WithAutoCompact() Option {
 	}
 }
 
+// WithCompactionFactory supplies the Compactor created for each auto-compacted
+// subagent. The factory should set ContextLength, TriggerCap, the per-run
+// summary cap, logger, and any hot-reload sources. An explicit WithCompactor
+// still wins.
+func WithCompactionFactory(fn func() *llm.Compactor) Option {
+	return func(sa *SubAgent) {
+		sa.compactionFactory = fn
+	}
+}
+
+// WithSummaryTarget selects the optional light model for compaction summaries.
+func WithSummaryTarget(fn func(context.Context) *llm.CompactionSummaryTarget) Option {
+	return func(sa *SubAgent) {
+		sa.summaryTargetFn = fn
+	}
+}
+
 // WithReduction 开启「工具输出缩减」in-loop 压缩（按 step 裁剪超大/过旧工具结果），
 // 是单轮委托 context 爆炸的核心防线。rc 为零值时等同于关闭。
 func WithReduction(rc llm.ReductionConfig) Option {
@@ -216,7 +243,14 @@ func New(provider llm.Provider, model string, opts ...Option) *SubAgent {
 	// autoCompact 且无显式实例时，为每个 subagent 创建独立 Compactor，
 	// 避免并发 subagent 共享内部状态互相污染。
 	if sa.autoCompact && sa.compactor == nil {
-		sa.compactor = llm.NewCompactor(llm.DefaultCompactionConfig())
+		if sa.compactionFactory != nil {
+			sa.compactor = sa.compactionFactory()
+		}
+		if sa.compactor == nil {
+			cfg := llm.DefaultCompactionConfig()
+			cfg.MaxCompactions = llm.DefaultMaxCompactionsPerRun
+			sa.compactor = llm.NewCompactor(cfg)
+		}
 	}
 	// 持久 subagent 多轮对话超滑窗时，用 LLM 摘要替代纯删除（压缩优先），
 	// 避免早期上下文永久丢失。仅当 compactor+provider 齐备时启用；
@@ -302,6 +336,7 @@ func (sa *SubAgent) ChatWithResult(ctx context.Context, text string) (*llm.Gener
 			}
 		}
 		cfg.PrepareStep = sa.wrapBudgetNudge(cfg.PrepareStep)
+		cfg.Abort = sa.compactionAbort()
 		result, err := llm.OrchestrateGenerate(ctx, sa.provider, cfg)
 		if err != nil {
 			return nil, errs.Wrapf(err, "subagent %q: orchestrated generate failed", sa.name)
@@ -379,6 +414,7 @@ func (sa *SubAgent) Stream(ctx context.Context, text string) (*llm.StreamResult,
 			}
 		}
 		cfg.PrepareStep = sa.wrapBudgetNudge(cfg.PrepareStep)
+		cfg.Abort = sa.compactionAbort()
 		result, err := llm.OrchestrateStream(ctx, sa.provider, cfg)
 		if err != nil {
 			return nil, errs.Wrapf(err, "subagent %q: orchestrated stream failed", sa.name)
@@ -534,7 +570,11 @@ func (sa *SubAgent) buildOrchestrateHooks(ctx context.Context) (
 		onToolResults = sa.reducerOnToolResults
 	}
 	if sa.compactor != nil {
-		compactHook := llm.CompactionPrepareStepWithProvider(sa.compactor, sa.provider)(ctx)
+		var target *llm.CompactionSummaryTarget
+		if sa.summaryTargetFn != nil {
+			target = sa.summaryTargetFn(ctx)
+		}
+		compactHook := llm.CompactionPrepareStepWithTarget(sa.compactor, sa.provider, target)(ctx)
 		basePrepare := prepareStep
 		prepareStep = func(p *llm.GenerateParams) *llm.GenerateParams {
 			if basePrepare != nil {
@@ -547,6 +587,14 @@ func (sa *SubAgent) buildOrchestrateHooks(ctx context.Context) (
 		}
 	}
 	return prepareStep, onToolResults
+}
+
+// compactionAbort stops a tool loop that has already hit the per-run summary cap.
+func (sa *SubAgent) compactionAbort() func() error {
+	if sa == nil || sa.compactor == nil {
+		return nil
+	}
+	return sa.compactor.RunLimitError
 }
 
 // stepBudget returns the soft step budget and the hard ceiling.

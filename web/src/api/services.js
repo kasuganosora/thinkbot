@@ -812,6 +812,11 @@ export const workflowApi = {
   retryNode(wfId, nodeId) {
     if (USE_MOCK) return mockResolve(() => ({ workflowId: wfId, nodeId, status: 'running' }))
     return request('POST', `/api/workflows/${wfId}/nodes/${nodeId}/retry`)
+  },
+  // POST /api/workflows/:id/terminate → { workflowId, status: 'terminated' }
+  terminate(wfId) {
+    if (USE_MOCK) return mockResolve(() => ({ workflowId: wfId, status: 'terminated' }))
+    return request('POST', `/api/workflows/${wfId}/terminate`)
   }
 }
 
