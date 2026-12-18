@@ -167,6 +167,29 @@ func (m *SubAgentManager) SetAutoCompact(enable bool) {
 	)...)
 }
 
+// SetCompactionFactory installs the Compactor builder used by auto-compact.
+// Each delegated subagent calls fn once so compactors stay isolated.
+// The factory should copy the active model's context length and the
+// configured trigger cap into CompactionConfig.
+func (m *SubAgentManager) SetCompactionFactory(fn func() *llm.Compactor) {
+	if fn == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.defaultOpts = append([]Option(nil), append(m.defaultOpts, WithCompactionFactory(fn))...)
+}
+
+// SetSummaryTarget installs the optional light-model selector for summaries.
+func (m *SubAgentManager) SetSummaryTarget(fn func(context.Context) *llm.CompactionSummaryTarget) {
+	if fn == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.defaultOpts = append([]Option(nil), append(m.defaultOpts, WithSummaryTarget(fn))...)
+}
+
 // resolveTools 解析子 Agent 场景下可用的工具列表（IsSubagent=true）。
 // toolMgr 为 nil 时返回 nil（子 Agent 不带工具）。
 //

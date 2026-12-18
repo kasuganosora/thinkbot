@@ -34,6 +34,31 @@
         class="wf-goal"
         data-testid="chat-workflow-goal"
       >{{ goalLabel ? '目标 · ' + goalLabel : '目标模式' }}</span>
+      <span
+        v-if="isLive"
+        class="wf-terminate"
+        @click.stop
+        @pointerdown.stop
+        @keydown.stop
+      >
+        <t-popconfirm
+          theme="warning"
+          content="终止后正在运行的任务会停止，并且重启后不会继续。确定终止？"
+          confirm-btn="终止"
+          cancel-btn="取消"
+          @confirm="terminateWorkflow"
+        >
+          <t-button
+            theme="danger"
+            variant="text"
+            size="small"
+            :loading="terminating"
+            :disabled="terminating"
+            data-testid="chat-workflow-terminate"
+            aria-label="终止工作流"
+          >终止</t-button>
+        </t-popconfirm>
+      </span>
       <t-icon
         :name="expanded ? 'chevron-up' : 'chevron-down'"
         class="wf-chevron"
@@ -186,6 +211,7 @@ const workflow = ref(null)
 const rawNodes = ref([])
 const expanded = ref(true)
 const retrying = ref('')
+const terminating = ref(false)
 let pollTimer = null
 
 // ---- 节点详情（结果/错误）折叠与 markdown 渲染 ----
@@ -576,6 +602,21 @@ function onVisibilityChange() {
   })
 }
 
+async function terminateWorkflow() {
+  if (!props.workflowId || terminating.value || !isLive.value) return
+  terminating.value = true
+  try {
+    await workflowApi.terminate(props.workflowId)
+    workflow.value = { ...(workflow.value || {}), status: 'terminated' }
+    stopLive()
+    MessagePlugin.success('工作流已终止')
+  } catch (e) {
+    MessagePlugin.error(`终止失败：${e.message || e}`)
+  } finally {
+    terminating.value = false
+  }
+}
+
 async function retry(node) {
   retrying.value = node.id
   try {
@@ -673,6 +714,16 @@ onBeforeUnmount(() => {
   font-size: 12px;
   color: var(--bp-warning);
   font-variant-numeric: tabular-nums;
+}
+.wf-terminate {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+}
+.wf-terminate :deep(.t-button) {
+  padding: 0 6px;
+  height: 24px;
+  font-size: 12px;
 }
 .wf-chevron {
   color: var(--bp-label-tertiary);

@@ -114,6 +114,26 @@ func (e *Executor) nodeLogger(ctx context.Context, node *DAGNode) *zap.SugaredLo
 // of this value; prompts must read that helper instead of hardcoding a duration.
 var nodeStuckTimeout = 12 * time.Minute
 
+// nodeToolHardSteps is the absolute tool-step ceiling for execute and review.
+// The soft budget stays the manager default (25). The steps between the nudge
+// and this cap are for wrapping up from artifacts already on disk, instead of
+// running until the two-hour watchdog.
+const nodeToolHardSteps = 40
+
+// nodeExecBudgetNudge is injected on the last soft execution step.
+const nodeExecBudgetNudge = `Tool-step budget is nearly exhausted. Stop calling tools. Finish the task from the files and command output you already have, and write the final result now. Do not start a new investigation.`
+
+// nodeReviewBudgetNudge is injected on the last soft review step.
+const nodeReviewBudgetNudge = `Review tool-step budget is nearly exhausted. Stop calling tools. Using the evidence you already gathered, emit the required review verdict now.`
+
+func nodeStepGuards(nudge string) []subagent.Option {
+	return []subagent.Option{
+		subagent.WithStuckTimeout(nodeStuckTimeout),
+		subagent.WithHardToolSteps(nodeToolHardSteps),
+		subagent.WithBudgetNudge(nudge),
+	}
+}
+
 // nodeHardLimitMinutes is the node wall-clock cap in whole minutes.
 func nodeHardLimitMinutes() int {
 	mins := int(subagent.HardTimeoutFor(nodeStuckTimeout) / time.Minute)
@@ -189,8 +209,8 @@ func (e *Executor) Execute(ctx context.Context, node *DAGNode) (string, error) {
 	// 那些写入同样是冲突检测的対象。
 	rec := newWriteRecorder()
 	result, err := e.saMgr.DelegateStream(e.withNodeContext(ctx, node, rec), node.SystemPrompt, node.Task,
-		subagent.WithStuckTimeout(nodeStuckTimeout),
-		subagent.WithToolAllowlist(e.toolsForNode(node)...))
+		append(nodeStepGuards(nodeExecBudgetNudge),
+			subagent.WithToolAllowlist(e.toolsForNode(node)...))...)
 	e.recordWrittenPaths(node, rec)
 	if err != nil {
 		span.RecordError(err)
@@ -307,8 +327,8 @@ func (e *Executor) ExecuteWithFeedback(ctx context.Context, node *DAGNode, prevR
 
 	rec := newWriteRecorder()
 	result, err := e.saMgr.DelegateStream(e.withNodeContext(ctx, node, rec), node.SystemPrompt, task,
-		subagent.WithStuckTimeout(nodeStuckTimeout),
-		subagent.WithToolAllowlist(e.toolsForNode(node)...))
+		append(nodeStepGuards(nodeExecBudgetNudge),
+			subagent.WithToolAllowlist(e.toolsForNode(node)...))...)
 	e.recordWrittenPaths(node, rec)
 	if err != nil {
 		span.RecordError(err)
@@ -381,8 +401,8 @@ func (e *Executor) Review(ctx context.Context, node *DAGNode, product string) (*
 	// 它也可能写文件——那同样是并发风险的一部分，不该漏记。
 	rec := newWriteRecorder()
 	raw, err := e.saMgr.DelegateStream(e.withNodeContext(ctx, node, rec), reviewPrompt, reviewTask,
-		subagent.WithStuckTimeout(nodeStuckTimeout),
-		subagent.WithToolAllowlist(e.toolsForNode(node)...))
+		append(nodeStepGuards(nodeReviewBudgetNudge),
+			subagent.WithToolAllowlist(e.toolsForNode(node)...))...)
 	e.recordWrittenPaths(node, rec)
 	if err != nil {
 		span.RecordError(err)

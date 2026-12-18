@@ -67,7 +67,7 @@ const healDiagnoseSystemPrompt = `You are a workflow failure root-cause diagnost
 
 You have read / grep / glob tools so you can:
 - Inspect the code directories and files covered by the failed node to verify the actual file count and line count (do not trust the task wording blindly — inspect it yourself);
-- Read the runtime log (default /tmp/thinkbot.log) and look up this node's ID to find its tool call summary (total_calls / steps), LLM generation latency, and whether context deadline exceeded or output truncation occurred.
+- Read the runtime log (__LOG_FILE__) and look up this node's ID to find its tool call summary (total_calls / steps), LLM generation latency, and whether context deadline exceeded or output truncation occurred.
 
 Base your judgment on real evidence and classify the failure into one of the following categories:
 
@@ -120,15 +120,43 @@ const healMinConfidence = 0.6
 // maxHealRefinements 单个节点允许被自动细化的最大次数，防止"拆了还超→再拆→爆炸"。
 const maxHealRefinements = 2
 
-// DiagnoseNode 运行诊断 subagent 判定失败根因。
-// 入参 node 是当前失败的节点；返回诊断结论。任何错误都返回 (zero, err)，由调用方退回到现有 failed 路径。
-func (a *Analyzer) DiagnoseNode(ctx context.Context, node *DAGNode, wf *Workflow) (Diagnosis, error) {
+// diagnosisLogFile is the log path interpolated into the diagnosis prompt.
+// An empty path must not fall back to a hardcoded temporary file.
+func diagnosisLogFile(path string) string {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return "no configured application log file; skip log inspection and use the failure error plus the workspace"
+	}
+	return path
+}
+
+func diagnosisFailureText(node *DAGNode, failure error) string {
+	if failure != nil {
+		if msg := strings.TrimSpace(failure.Error()); msg != "" {
+			return msg
+		}
+	}
+	if node != nil {
+		return node.Error
+	}
+	return ""
+}
+
+func healSystemPrompt(logPath string) string {
+	return strings.ReplaceAll(healDiagnoseSystemPrompt, "__LOG_FILE__", diagnosisLogFile(logPath))
+}
+
+// DiagnoseNode runs a diagnosis subagent to classify why a node failed.
+// failure is the real error from this attempt; node.Error may still be empty, so it is not sufficient on its own.
+// Any error returns (zero, err) and the caller falls back to the existing failed path.
+func (a *Analyzer) DiagnoseNode(ctx context.Context, node *DAGNode, wf *Workflow, failure error) (Diagnosis, error) {
 	ctx, span := a.tracer.Start(ctx, "workflow.analyzer.diagnose")
 	defer span.End()
 
 	logger := traceid.WithLoggerFrom(ctx, a.logger)
 	logger.Infow("healing: diagnosing failed node",
-		"node_id", node.ID, "node_name", node.Name, "tool_profile", node.ToolProfile, "error", node.Error)
+		"node_id", node.ID, "node_name", node.Name, "tool_profile", node.ToolProfile,
+		"error", diagnosisFailureText(node, failure))
 
 	// 档位必须告诉诊断 agent：否则它看不到「节点被限制了工具」这个事实，
 	// 会把档位不足误判成 granularity，然后白白细化一次——拆细节点解决不了缺工具。
@@ -137,6 +165,10 @@ func (a *Analyzer) DiagnoseNode(ctx context.Context, node *DAGNode, wf *Workflow
 		profile = ProfileFull
 	}
 
+	logFile := ""
+	if a.ec.LogFilePath != "" {
+		logFile = a.ec.LogFilePath
+	}
 	task := fmt.Sprintf(`Failed node diagnosis task:
 
 Node ID: %s
@@ -151,10 +183,10 @@ Retry Count So Far: %d
 Original Workflow Requirement:
 %s
 
-First use read/grep/glob to inspect the actual code size covered by this node (file count and total lines), then inspect /tmp/thinkbot.log by node ID to extract its tool call summary and LLM latency evidence, and finally determine the root cause.
+First use read/grep/glob to inspect the actual code size covered by this node (file count and total lines), then inspect %s by node ID to extract its tool call summary and LLM latency evidence, and finally determine the root cause.
 IMPORTANT: if the failure was caused by an insufficient tool profile for the task, classify it as "capability" and provide "suggested_profile" — do NOT misclassify it as "granularity".
 Follow the output schema in your system prompt and wrap the JSON in <result>...</result>.`,
-		node.ID, node.Name, profile, node.Task, node.Error, node.RetryCount, wf.Requirement)
+		node.ID, node.Name, profile, node.Task, diagnosisFailureText(node, failure), node.RetryCount, wf.Requirement, diagnosisLogFile(logFile))
 
 	ctx, modelMax := a.liveCall(ctx)
 	modelName := a.ec.AnalyzerModel
@@ -181,7 +213,7 @@ Follow the output schema in your system prompt and wrap the JSON in <result>...<
 		subagent.WithReasoningEffort(healEffort),
 		subagent.WithStuckTimeout(healDiagnoseStuckTimeout),
 	)
-	raw, err := a.saMgr.DelegateStream(callCtx, healDiagnoseSystemPrompt, task, callOpts...)
+	raw, err := a.saMgr.DelegateStream(callCtx, healSystemPrompt(logFile), task, callOpts...)
 	if err != nil {
 		return Diagnosis{}, errs.Wrap(err, "healing diagnosis LLM call failed")
 	}
@@ -366,7 +398,12 @@ func (s *Scheduler) trySelfHeal(ctx context.Context, node *DAGNode, lastErr erro
 		}
 	}
 	if diag.Category == "" {
-		d, err := s.analyzer.DiagnoseNode(ctx, node, s.wf)
+		if node.Error == "" && lastErr != nil {
+			s.mu.Lock()
+			node.Error = lastErr.Error()
+			s.mu.Unlock()
+		}
+		d, err := s.analyzer.DiagnoseNode(ctx, node, s.wf, lastErr)
 		if err != nil {
 			s.healLog(ctx, "diagnosis failed, fallback", zap.String("node_id", node.ID), zap.Error(err))
 			return false

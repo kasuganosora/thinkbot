@@ -1780,6 +1780,36 @@ func contextCheckpointTTLFromStore(store *config.Store) time.Duration {
 // compactionConfigFromConfig 将配置模块的会话压缩配置转换为 llm 包的 CompactionConfig。
 // 两包字段一一对齐；配置模块的 CompactionConfig 定义在 config 包内以避免 config↔llm
 // 循环依赖（与 ToolOutputConfig 同一手法）。
+// workflowSummaryTarget picks the light model for workflow subagent summaries.
+// A missing light model leaves summaries on the main provider.
+func workflowSummaryTarget(ctx context.Context, slot *bot.LLMSlot, bundle *bot.LLMBundle) *llm.CompactionSummaryTarget {
+	snap := bot.LLMSnapshotFrom(ctx)
+	if snap == nil && slot != nil {
+		snap = slot.Current()
+	}
+	if snap != nil && snap.Light != nil && snap.LightModel != nil && snap.LightDef.Model != "" {
+		return &llm.CompactionSummaryTarget{
+			Provider:      snap.Light,
+			Model:         snap.LightModel,
+			MaxTokens:     snap.LightDef.MaxTokens,
+			ContextLength: snap.LightDef.ContextLength,
+			Temperature:   snap.LightDef.Temperature,
+			TopP:          snap.LightDef.TopP,
+		}
+	}
+	if bundle != nil && bundle.Light != nil && bundle.LightDef.Model != "" {
+		return &llm.CompactionSummaryTarget{
+			Provider:      bundle.Light,
+			Model:         llm.ChatModel(bundle.LightDef.Model),
+			MaxTokens:     bundle.LightDef.MaxTokens,
+			ContextLength: bundle.LightDef.ContextLength,
+			Temperature:   bundle.LightDef.Temperature,
+			TopP:          bundle.LightDef.TopP,
+		}
+	}
+	return nil
+}
+
 func compactionConfigFromConfig(c config.CompactionConfig, contextLength, outputReserve int) *llm.CompactionConfig {
 	return &llm.CompactionConfig{
 		MaxTokens:            c.MaxTokens,
@@ -2268,6 +2298,12 @@ func (s *BotService) StartBot(ctx context.Context, id string) error {
 		},
 		InternalPolicy: internalPol,
 		EventBus:       s.eventBus,
+		CompactionLimits: func(ctx context.Context) (int, int) {
+			return liveMainLimits(ctx, slot, bundle.MainDef)
+		},
+		SummaryTarget: func(ctx context.Context) *llm.CompactionSummaryTarget {
+			return workflowSummaryTarget(ctx, slot, bundle)
+		},
 		// 让工作流内部 SubAgent（需求分析/节点执行/审查）继承本 bot 的工作空间工具
 		// （exec/读/写/列目录等），使其能像主 Agent 的 SubAgent 一样操作仓库——
 		// 例如「审查并修复代码」类目标模式可真正读取源码、运行 go build/vet、落地修改。

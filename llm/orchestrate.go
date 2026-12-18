@@ -51,6 +51,11 @@ type OrchestrateConfig struct {
 	// It receives the current params and may return new params to override them.
 	PrepareStep func(*GenerateParams) *GenerateParams
 
+	// Abort is checked after PrepareStep. A non-nil error ends the run.
+	// Subagents use it to surface the compaction circuit breaker, which
+	// PrepareStep cannot return directly.
+	Abort func() error
+
 	// OnToolResults is called after tools execute but before results are
 	// appended to the message history. It can modify, filter, or truncate
 	// the results (e.g., for context-window management). If nil, results
@@ -338,6 +343,9 @@ func OrchestrateGenerate(ctx context.Context, prov Provider, cfg *OrchestrateCon
 		}
 		if step > 0 {
 			messages = applyPrepareStep(cfg, messages)
+			if err := abortAfterPrepare(cfg); err != nil {
+				return nil, err
+			}
 		}
 		messages = PatchToolCalls(messages)
 
@@ -665,6 +673,10 @@ func OrchestrateStream(ctx context.Context, prov Provider, cfg *OrchestrateConfi
 			}
 			if step > 0 {
 				messages = applyPrepareStep(cfg, messages)
+				if err := abortAfterPrepare(cfg); err != nil {
+					send(&ErrorPart{Error: err})
+					break
+				}
 			}
 			// 中途追加：把用户在流式生成中补充的内容注入当前轮（Claude-CLI 风格）。
 			//
@@ -1234,6 +1246,13 @@ func applyLiveCompaction(ctx context.Context, live *LiveContext, messages []Mess
 		}
 	}
 	return out
+}
+
+func abortAfterPrepare(cfg *OrchestrateConfig) error {
+	if cfg == nil || cfg.Abort == nil {
+		return nil
+	}
+	return cfg.Abort()
 }
 
 func applyPrepareStep(cfg *OrchestrateConfig, messages []Message) []Message {

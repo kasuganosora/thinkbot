@@ -11,11 +11,10 @@ import (
 )
 
 // ============================================================================
-// 工作流监控 Handler — 只读查询 / 崩溃恢复（admin）
+// Workflow monitoring handlers — read-only queries, crash recovery, and terminate.
 //
-// 工作流的创建（Submit）、流程控制（retry/terminate）由 Agent 通过
-// task / task_control 工具完成，不通过 REST API 暴露。
-// 终止操作由 session 生命周期信号触发，连通 pipeline 一起终止。
+// Agents create workflows through the task tool.
+// A running workflow can be stopped immediately with POST /api/workflows/:wfId/terminate.
 // ============================================================================
 
 // handleGetSessionWorkflow 返回指定 bot + 会话最近提交的一条工作流。
@@ -258,6 +257,39 @@ func (s *Server) handleContinueWorkflow(c *gin.Context) {
 
 	auditLog(c, s.logger, "continue_workflow", "workflow", wfID)
 	OK(c, gin.H{"workflowId": wfID, "status": "continuing"})
+}
+
+// handleTerminateWorkflow cancels a running workflow and persists terminated.
+// POST /api/workflows/:wfId/terminate
+//
+// @Summary      Terminate a workflow
+// @Description  Cancels a running workflow and its subagents, and persists terminated. An already-terminated workflow stays successful; completed or failed returns 409.
+// @Tags         Workflow
+// @Produce      json
+// @Param        wfId  path  string  true  "Workflow ID"
+// @Success      200   {object}  Response
+// @Failure      404   {object}  Response
+// @Failure      409   {object}  Response
+// @Security     CookieAuth
+// @Router       /api/workflows/{wfId}/terminate [post]
+func (s *Server) handleTerminateWorkflow(c *gin.Context) {
+	wfID := c.Param("wfId")
+	if strings.TrimSpace(wfID) == "" {
+		Fail(c, errs.BadRequest("workflow id is required"))
+		return
+	}
+
+	mgr, err := s.workflowSvc.Manager()
+	if err != nil {
+		Fail(c, errs.Wrap(err, "workflow engine not available"))
+		return
+	}
+	if err := mgr.Terminate(wfID); err != nil {
+		Fail(c, errs.Wrap(err, "failed to terminate workflow"))
+		return
+	}
+	auditLog(c, s.logger, "terminate_workflow", "workflow", wfID)
+	OK(c, gin.H{"workflowId": wfID, "status": "terminated"})
 }
 
 // handleRetryWorkflowNode 重试工作流中的指定节点。

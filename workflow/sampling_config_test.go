@@ -104,7 +104,7 @@ func TestHealOmitsSamplingForOmitModel(t *testing.T) {
 	}, nil)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if _, err := a.DiagnoseNode(ctx, &DAGNode{ID: "n1", Name: "n", Task: "read", Error: "timeout"}, &Workflow{Requirement: "work"}); err != nil {
+	if _, err := a.DiagnoseNode(ctx, &DAGNode{ID: "n1", Name: "n", Task: "read", Error: "timeout"}, &Workflow{Requirement: "work"}, nil); err != nil {
 		t.Fatal(err)
 	}
 	refineBodies := serveChat(t, func(int) (int, string) {

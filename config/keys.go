@@ -91,6 +91,15 @@ const (
 	// review 节点在节点级迭代（MaxIterations）仍不通过时，回退到 Feedback 目标节点重新执行，
 	// 每轮闭环计数 +1；达到该上限仍不通过则工作流失败。0 表示使用代码兜底默认（5）。
 	KeyWorkflowGoalMaxIterations = "workflow.goal_max_iterations"
+
+	// KeyWorkflowReviewTimeoutMS is one review iteration's wall-clock timeout, in milliseconds.
+	// Default is 30 minutes. A review that keeps producing output is also bounded by the
+	// node watchdog; this deadline stops a review call that never returns.
+	KeyWorkflowReviewTimeoutMS = "workflow.review_timeout_ms"
+
+	// defaultReviewTimeoutMS is 30 minutes, relaxed from the previous hardcoded 10 minutes
+	// so a heavy review can finish without being cut off mid-pass.
+	defaultReviewTimeoutMS = 1800000
 )
 
 // Engagement 键。
@@ -383,6 +392,10 @@ const (
 
 	// KeyCompactionAuto 是否启用自动压缩。默认 true。
 	KeyCompactionAuto = "compaction.auto"
+
+	// KeyCompactionMaxPerRun caps semantic compactions inside one subagent run.
+	// 0 uses the built-in default. The main agent session compactor is not capped.
+	KeyCompactionMaxPerRun = "compaction.max_per_run"
 )
 
 // System 键。

@@ -3,6 +3,7 @@ package workflow
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -34,6 +35,9 @@ type runningInstance struct {
 	scheduler *Scheduler
 	cancel    context.CancelFunc
 	done      chan struct{}
+	// stop is set by Terminate before the scheduler exists (analysis phase)
+	// so runScheduler does not start work that should already be finished.
+	stop bool
 }
 
 // Manager 管理所有工作流实例。
@@ -437,19 +441,11 @@ func (m *Manager) analyzeAndRun(ctx context.Context, wf *Workflow, maxParallel i
 	wf.ClearAnalyzeMessage()
 	m.mu.Unlock()
 
-	if err != nil {
-		// 分析阶段被显式终止（bgCtx 被 Control(terminate) 取消）：标记为 terminated 而非 failed，
-		// 避免把"用户/bot 主动终止"误报成"分析失败"。
-		if ctx.Err() != nil {
-			m.logger.Infow("analysis terminated", "workflow_id", wf.ID, "error", err)
-			wf.Status = WorkflowTerminated
-			wf.Error = "分析阶段被终止（需求分析未完成）"
-			_ = m.repo.Save(wf)
-			m.metrics.Terminated.Add(1)
-			m.emitWorkflowEvent(ctx, wf.ID, outbound.EventWorkflowTerminated, map[string]any{
-				"error": wf.Error,
-			})
-			m.cleanupRunning(wf.ID)
+	if err != nil || ctx.Err() != nil || m.workflowStopRequested(wf.ID) {
+		// An explicit terminate canceled the analysis context. Record terminated
+		// rather than failed, so a user stop is not reported as an analysis failure.
+		if ctx.Err() != nil || m.workflowStopRequested(wf.ID) {
+			m.finishAnalysisTerminated(ctx, wf, err)
 			return
 		}
 		// Classify the failure. A phase deadline is a timeout, not proof that
@@ -517,10 +513,15 @@ func (m *Manager) runScheduler(ctx context.Context, wf *Workflow, maxParallel in
 	scheduler := NewScheduler(wf, m.executor, m.repo, cfg, m.ec, m.tp, m.logger, m.emitter, &m.metrics, m.analyzer)
 
 	m.mu.Lock()
+	stop := false
 	if inst, ok := m.running[wf.ID]; ok {
 		inst.scheduler = scheduler
+		stop = inst.stop
 	}
 	m.mu.Unlock()
+	if stop || wf.Status == WorkflowTerminated {
+		scheduler.Terminate()
+	}
 
 	finalStatus := scheduler.Run(ctx)
 	m.logger.Infow("workflow finished", "workflow_id", wf.ID, "status", finalStatus)
@@ -545,7 +546,11 @@ func (m *Manager) runScheduler(ctx context.Context, wf *Workflow, maxParallel in
 	case WorkflowFailed:
 		m.metrics.Failed.Add(1)
 	case WorkflowTerminated:
-		m.metrics.Terminated.Add(1)
+		// Manager.Terminate already counted a stop that landed before this
+		// scheduler existed. Counting again would double the metric.
+		if !stop {
+			m.metrics.Terminated.Add(1)
+		}
 	}
 
 	// 唤醒 agent 续跑：仅当阻塞等待方已退出（超时/取消/历史或外部触发的工作流）
@@ -1255,6 +1260,121 @@ func (m *Manager) ListNodes(wfID, format string) (*ListNodesResult, error) {
 	return result, nil
 }
 
+// workflowStopRequested reports a Terminate that arrived before the scheduler existed.
+func (m *Manager) workflowStopRequested(wfID string) bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	inst := m.running[wfID]
+	return inst != nil && inst.stop
+}
+
+// finishAnalysisTerminated records a user terminate that interrupted analysis.
+// The HTTP handler may already have persisted the status; this keeps the
+// goroutine from later marking the workflow failed.
+func (m *Manager) finishAnalysisTerminated(ctx context.Context, wf *Workflow, cause error) {
+	m.logger.Infow("analysis terminated", "workflow_id", wf.ID, "error", cause)
+	if wf.Status != WorkflowTerminated {
+		wf.Status = WorkflowTerminated
+		wf.Error = "分析阶段被终止（需求分析未完成）"
+		now := time.Now()
+		wf.FinishedAt = &now
+		_ = m.repo.Save(wf)
+		m.metrics.Terminated.Add(1)
+	}
+	m.emitWorkflowEvent(ctx, wf.ID, outbound.EventWorkflowTerminated, map[string]any{
+		"error": wf.Error,
+	})
+	m.cleanupRunning(wf.ID)
+}
+
+// Terminate cancels a running workflow immediately: the scheduler context,
+// in-flight subagents, and any not-yet-started analysis. The persisted status
+// is terminated, which Recover will not relaunch.
+//
+// Already-terminated workflows succeed without another write. A workflow that
+// already finished as completed or failed returns a conflict.
+func (m *Manager) Terminate(wfID string) error {
+	if strings.TrimSpace(wfID) == "" {
+		return errs.BadRequest("workflow id is required")
+	}
+	wf, err := m.repo.Get(wfID)
+	if err != nil {
+		if strings.Contains(strings.ToLower(err.Error()), "not found") {
+			return errs.NotFound(fmt.Sprintf("workflow %s not found", wfID))
+		}
+		return err
+	}
+	if wf.Status == WorkflowTerminated {
+		return nil
+	}
+	if wf.Status.IsTerminal() {
+		return errs.Conflict(fmt.Sprintf("workflow %s is already %s", wfID, wf.Status))
+	}
+
+	m.mu.Lock()
+	inst := m.running[wfID]
+	schedulerRunning := false
+	if inst != nil {
+		inst.stop = true
+		if inst.scheduler != nil {
+			schedulerRunning = true
+			inst.scheduler.Terminate()
+		}
+		if inst.cancel != nil {
+			inst.cancel()
+		}
+		if inst.wf != nil {
+			wf = inst.wf
+		}
+	}
+	m.mu.Unlock()
+
+	// The scheduler marks the live workflow under its own lock. When it is
+	// not running yet, mark the record here so a crash cannot revive it.
+	if !schedulerRunning {
+		markWorkflowTerminated(wf)
+	}
+	if err := m.repo.Save(wf); err != nil {
+		return errs.Wrap(err, "failed to persist terminated workflow")
+	}
+	m.emitWorkflowEvent(context.Background(), wfID, outbound.EventWorkflowTerminated, map[string]any{
+		"error": wf.Error,
+	})
+	// A live scheduler records the metric when its run returns. Analysis and
+	// orphaned rows have no such return, so count them here.
+	if !schedulerRunning {
+		m.metrics.Terminated.Add(1)
+	}
+	return nil
+}
+
+// markWorkflowTerminated sets the terminal status and skips unfinished nodes.
+// Used when no scheduler lock is held.
+func markWorkflowTerminated(wf *Workflow) {
+	if wf == nil {
+		return
+	}
+	if !wf.Status.IsTerminal() {
+		wf.Status = WorkflowTerminated
+	}
+	if wf.Error == "" {
+		wf.Error = "workflow terminated"
+	}
+	now := time.Now()
+	if wf.FinishedAt == nil {
+		wf.FinishedAt = &now
+	}
+	for _, n := range wf.Nodes {
+		if n == nil || n.Status.IsTerminal() {
+			continue
+		}
+		n.Status = NodeSkipped
+		n.Error = "workflow terminated"
+		t := now
+		n.CompletedAt = &t
+	}
+}
+
 // ============================================================================
 // Control — 流程控制（重试 / 终止）
 // ============================================================================
@@ -1300,25 +1420,15 @@ func (m *Manager) Control(ctx context.Context, wfID string, req ControlRequest) 
 
 	switch req.Action {
 	case ActionTerminate:
-		if !ok {
-			return nil, errs.New("workflow is not running")
-		}
-		// 分析阶段尚未产生任何子任务：bot 在此阶段主动终止几乎总是误判
-		// （例如把模型"思考/首 token 延迟"当成卡死）。拒绝终止，让需求分析
-		// 继续完成，避免杀死一个本可成功的工作流。进入 running 后仍可正常终止。
-		if wf.Status == WorkflowAnalyzing {
+		// During analysis the bot has not produced any sub-tasks yet. Stopping here
+		// is usually a false alarm (for example treating a slow first token as a stall).
+		// Refuse the agent-tool terminate and let analysis finish. Once the workflow
+		// is running it can be stopped normally. The HTTP Terminate endpoint does not use this guard.
+		if ok && wf.Status == WorkflowAnalyzing {
 			return nil, errs.New("任务仍在分析中，暂不能终止；请等待分析完成（进入 running）后再终止，或修正需求后重新提交")
 		}
-		// 在锁内读取 scheduler/cancel，避免与 runScheduler 的写入产生 data race
-		m.mu.RLock()
-		scheduler := inst.scheduler
-		cancelFn := inst.cancel
-		m.mu.RUnlock()
-		if scheduler != nil {
-			scheduler.Terminate()
-		} else {
-			// analyzing 阶段 scheduler 尚未创建，取消 context 中断分析
-			cancelFn()
+		if err := m.Terminate(wfID); err != nil {
+			return nil, err
 		}
 		return &ControlResult{
 			WorkflowID: wfID,

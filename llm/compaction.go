@@ -2,6 +2,7 @@ package llm
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"regexp"
 	"strings"
@@ -47,6 +48,18 @@ const (
 	// DoomLoopThreshold 连续压缩次数上限，防止无限压缩循环。
 	DoomLoopThreshold = 3
 
+	// DefaultMaxCompactionsPerRun is the per-run cap on semantic compactions
+	// for one subagent. DoomLoopThreshold only counts a streak that fails to
+	// shrink the prompt; a run that summarizes successfully, re-reads files,
+	// and summarizes again never reaches it. This cap counts every summary
+	// in the run and fails the run instead of looping.
+	DefaultMaxCompactionsPerRun = 8
+)
+
+// ErrCompactionRunLimit is returned when a single run exceeds MaxCompactions.
+var ErrCompactionRunLimit = errors.New("compaction circuit breaker: repeated compaction did not converge")
+
+const (
 	// DefaultTailTurns 默认保留的最近对话轮数。
 	DefaultTailTurns = 2
 
@@ -136,6 +149,11 @@ type CompactionConfig struct {
 	// Auto 是否启用自动压缩。
 	// 默认 true。
 	Auto bool
+
+	// MaxCompactions is the maximum number of semantic summaries in one run.
+	// 0 disables the per-run cap (main-agent sessions, which span many turns).
+	// Subagent auto-compact sets DefaultMaxCompactionsPerRun when unset.
+	MaxCompactions int
 }
 
 // CompactionSummaryTarget 描述自动压缩摘要使用的独立模型及其采样与窗口上限。
@@ -240,11 +258,13 @@ type Compactor struct {
 	cfgFn    func() CompactionConfig              // 非 nil 时每次读取现取（热加载）
 	limitSrc func(ctx context.Context) (int, int) // 钉住的上下文长度和输出预留；无钉时由调用方决定
 
-	mu              sync.Mutex
-	previousSummary string // 上次生成的摘要（用于增量更新，跨轮持久）
-	compactionCount int    // 单轮内连续压缩次数（doom loop 预防）；新回合由 ResetDoomLoop 清零
-	logger          *zap.SugaredLogger
-	policy          *InternalPolicy // reasoning_effort / output cap of the summary calls (nil = none)
+	mu               sync.Mutex
+	previousSummary  string // 上次生成的摘要（用于增量更新，跨轮持久）
+	compactionCount  int    // 单轮内连续压缩次数（doom loop 预防）；新回合由 ResetDoomLoop 清零
+	totalCompactions int    // summaries in this compactor's lifetime; not cleared by ResetDoomLoop
+	runLimitErr      error  // set when MaxCompactions is exceeded; read by the orchestrate abort hook
+	logger           *zap.SugaredLogger
+	policy           *InternalPolicy // reasoning_effort / output cap of the summary calls (nil = none)
 }
 
 // SetInternalPolicy sets the per-purpose policy (reasoning_effort, output cap)
@@ -368,6 +388,9 @@ func (c *Compactor) liveConfig() CompactionConfig {
 	}
 	if cfg.ReservedTokens <= 0 {
 		cfg.ReservedTokens = base.ReservedTokens
+	}
+	if cfg.MaxCompactions <= 0 {
+		cfg.MaxCompactions = base.MaxCompactions
 	}
 	return cfg
 }
@@ -605,6 +628,44 @@ func (c *Compactor) ResetDoomLoop() {
 	c.compactionCount = 0
 }
 
+// errIfCompactionBudgetSpent fails the run once semantic summaries hit MaxCompactions.
+// A zero cap keeps the historical unlimited behavior. The consecutive doom-loop
+// counter is separate and still resets when a summary actually shrinks the prompt.
+func (c *Compactor) errIfCompactionBudgetSpent() error {
+	limit := c.liveConfig().MaxCompactions
+	if limit <= 0 {
+		return nil
+	}
+	c.mu.Lock()
+	n := c.totalCompactions
+	c.mu.Unlock()
+	if n < limit {
+		return nil
+	}
+	err := fmt.Errorf("%w: %d compactions in this run (limit %d)", ErrCompactionRunLimit, n, limit)
+	c.rememberRunLimit(err)
+	return err
+}
+
+func (c *Compactor) rememberRunLimit(err error) {
+	c.mu.Lock()
+	if c.runLimitErr == nil {
+		c.runLimitErr = err
+	}
+	c.mu.Unlock()
+}
+
+// RunLimitError returns the per-run compaction circuit-breaker error, or nil.
+// Orchestrate loops call it after PrepareStep and abort the run when it is set.
+func (c *Compactor) RunLimitError() error {
+	if c == nil {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.runLimitErr
+}
+
 // compactionCountSnapshot 供可观测性日志读取当前计数（不修改状态）。
 func (c *Compactor) compactionCountSnapshot() int {
 	c.mu.Lock()
@@ -739,9 +800,13 @@ func (c *Compactor) compactWithTarget(ctx context.Context, params GenerateParams
 		c.ResetDoomLoop()
 		return params, nil
 	}
+	if err := c.errIfCompactionBudgetSpent(); err != nil {
+		return params, err
+	}
 
 	c.mu.Lock()
 	c.compactionCount++
+	c.totalCompactions++
 	c.mu.Unlock()
 
 	// Step 2: 需要摘要压缩
@@ -1237,6 +1302,11 @@ func CompactionPrepareStepWithTarget(compactor *Compactor, mainProvider Provider
 			}
 
 			newParams, err := compactor.compactWithTarget(ctx, *params, mainProvider, target)
+			if errors.Is(err, ErrCompactionRunLimit) {
+				// The run is not converging. Leave the error on the compactor
+				// so the orchestrate loop can abort instead of summarizing forever.
+				return nil
+			}
 			if err != nil {
 				// 压缩失败，降级为 prune-only
 				newParams = *params

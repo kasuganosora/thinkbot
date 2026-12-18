@@ -144,25 +144,30 @@ func (s *Scheduler) Run(ctx context.Context) WorkflowStatus {
 	logger := traceid.WithLoggerFrom(ctx, s.logger)
 	logger.Infow("scheduler started", "nodes", len(s.wf.Nodes), "max_parallel", s.maxParallel)
 
-	// 标记工作流为运行中 + 确保节点初始状态正确
-	now := time.Now()
+	// Mark the workflow running and normalize node state.
+	// A terminate that already landed must not be overwritten with running,
+	// and its skipped nodes must not be reset to pending.
 	s.mu.Lock()
-	s.wf.StartedAt = &now
-	s.wf.Status = WorkflowRunning
-
-	// 防御性初始化：非终态节点必须为 pending 才能被 ReadyNodes 选中
-	for _, n := range s.wf.Nodes {
-		if !n.Status.IsTerminal() && n.Status != NodePending {
-			n.Status = NodePending
+	stopped := s.terminated || s.wf.Status == WorkflowTerminated
+	if !stopped {
+		now := time.Now()
+		s.wf.StartedAt = &now
+		s.wf.Status = WorkflowRunning
+		for _, n := range s.wf.Nodes {
+			if !n.Status.IsTerminal() && n.Status != NodePending {
+				n.Status = NodePending
+			}
 		}
 	}
 	s.mu.Unlock()
 
 	// 发布工作流开始执行事件
-	s.emitter.Emit(ctx, outbound.EventWorkflowRunning, s.wf.ID, map[string]any{
-		"node_count":   len(s.wf.Nodes),
-		"max_parallel": s.maxParallel,
-	})
+	if !stopped {
+		s.emitter.Emit(ctx, outbound.EventWorkflowRunning, s.wf.ID, map[string]any{
+			"node_count":   len(s.wf.Nodes),
+			"max_parallel": s.maxParallel,
+		})
+	}
 
 	s.persist()
 
@@ -433,6 +438,13 @@ func (s *Scheduler) runNode(ctx context.Context, node *DAGNode) {
 			attribute.Int64("node.duration_ms", time.Since(nodeStart).Milliseconds()),
 		)
 		s.metrics.NodeFailed.Add(1)
+
+		// Populate the failure before self-heal. DiagnoseNode reads node.Error,
+		// and this assignment used to happen only after trySelfHeal returned,
+		// so the diagnosis prompt's Failure Error was empty.
+		s.mu.Lock()
+		node.Error = lastErr.Error()
+		s.mu.Unlock()
 
 		// 自愈：仅对「硬上限强杀」这类歧义失败触发根因诊断 + 局部重分析。
 		// 成功接管（细化并动态替换节点）则直接返回——不标记 failed、不级联跳过，
@@ -931,13 +943,42 @@ func (s *Scheduler) goalFeedbackReset(ctx context.Context, node *DAGNode, feedba
 // 终止与重试控制
 // ============================================================================
 
-// Terminate 发送终止信号。
+// Terminate signals the scheduler to stop and marks the workflow terminated
+// so a later persist cannot leave it recoverable.
 func (s *Scheduler) Terminate() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !s.terminated {
 		s.terminated = true
 		close(s.terminate)
+	}
+	s.markTerminatedLocked()
+}
+
+// markTerminatedLocked records the terminal status and skips unfinished nodes.
+// Caller holds s.mu.
+func (s *Scheduler) markTerminatedLocked() {
+	if s.wf == nil {
+		return
+	}
+	if !s.wf.Status.IsTerminal() {
+		s.wf.Status = WorkflowTerminated
+	}
+	if s.wf.Status == WorkflowTerminated && s.wf.Error == "" {
+		s.wf.Error = "workflow terminated"
+	}
+	if s.wf.FinishedAt == nil {
+		now := time.Now()
+		s.wf.FinishedAt = &now
+	}
+	for _, n := range s.wf.Nodes {
+		if n == nil || n.Status.IsTerminal() {
+			continue
+		}
+		n.Status = NodeSkipped
+		n.Error = "workflow terminated"
+		now := time.Now()
+		n.CompletedAt = &now
 	}
 }
 
@@ -1084,7 +1125,16 @@ func (s *Scheduler) emitCascadeSkipEvent(ctx context.Context, failedNodeID strin
 // 调用可能长时间挂起，没有整体超时则节点永久停留在 reviewing、scheduler 卡死。
 // 每个 review 迭代单独一个 timeout（见 reviewLoop 对 reviewWithInfraRetry 的包裹）。
 func (s *Scheduler) reviewTimeout() time.Duration {
-	return 10 * time.Minute
+	if s.ec.ReviewTimeout > 0 {
+		return s.ec.ReviewTimeout
+	}
+	return time.Duration(configReviewTimeoutMS()) * time.Millisecond
+}
+
+// configReviewTimeoutMS is the built-in review deadline when the engine
+// config did not set one. Kept aligned with config.defaultReviewTimeoutMS.
+func configReviewTimeoutMS() int {
+	return 1800000
 }
 
 func (s *Scheduler) computeFinalStatus() WorkflowStatus {
