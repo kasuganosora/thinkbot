@@ -44,7 +44,7 @@ type runningInstance struct {
 type Manager struct {
 	repo     *Repository
 	analyzer *Analyzer
-	executor *Executor
+	executor NodeExecutor // node runner; tests may substitute a fake
 	ec       EngineConfig
 	tracer   trace.Tracer
 	tp       trace.TracerProvider
@@ -143,10 +143,14 @@ func NewManager(repo *Repository, analyzer *Analyzer, executor *Executor, tp tra
 	if tp == nil {
 		tp = noop_trace.NewTracerProvider()
 	}
+	var nodeExec NodeExecutor
+	if executor != nil {
+		nodeExec = executor
+	}
 	return &Manager{
 		repo:              repo,
 		analyzer:          analyzer,
-		executor:          executor,
+		executor:          nodeExec,
 		ec:                ec,
 		tracer:            tp.Tracer("github.com/kasuganosora/thinkbot/workflow/manager"),
 		tp:                tp,

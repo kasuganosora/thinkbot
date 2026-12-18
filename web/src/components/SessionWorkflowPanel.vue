@@ -59,6 +59,31 @@
           >终止</t-button>
         </t-popconfirm>
       </span>
+      <span
+        v-else-if="workflow && workflow.status === 'terminated'"
+        class="wf-resume"
+        @click.stop
+        @pointerdown.stop
+        @keydown.stop
+      >
+        <t-popconfirm
+          theme="warning"
+          content="恢复后已完成的子任务会保留，未完成的子任务会继续执行。确定恢复？"
+          confirm-btn="恢复"
+          cancel-btn="取消"
+          @confirm="resumeWorkflow"
+        >
+          <t-button
+            theme="primary"
+            variant="text"
+            size="small"
+            :loading="resuming"
+            :disabled="resuming"
+            data-testid="chat-workflow-resume"
+            aria-label="恢复工作流"
+          >恢复</t-button>
+        </t-popconfirm>
+      </span>
       <t-icon
         :name="expanded ? 'chevron-up' : 'chevron-down'"
         class="wf-chevron"
@@ -212,6 +237,7 @@ const rawNodes = ref([])
 const expanded = ref(true)
 const retrying = ref('')
 const terminating = ref(false)
+const resuming = ref(false)
 let pollTimer = null
 
 // ---- 节点详情（结果/错误）折叠与 markdown 渲染 ----
@@ -479,7 +505,10 @@ watch(() => botStore.activeWorkflowStatus, (snap) => {
   // 时间戳守卫：忽略比当前已知的 SSE 数据更旧的快照（防止 Pinia 残留脏数据覆盖新拉取的 API 数据）
   if (snap._ts && snap._ts <= _lastSseTs) return
   // 阶段守卫：只接受「不比当前更早」的状态，避免 UI 从 running 倒退回 analyzing。
-  if (wfPhase(snap.status) < wfPhase(workflow.value?.status)) return
+  // 已终止的工作流被恢复后，状态会从 terminated 回到 running，这一步要放行。
+  const currentStatus = workflow.value?.status
+  const resumed = currentStatus === 'terminated' && (snap.status === 'running' || snap.status === 'analyzing' || snap.status === 'interrupted')
+  if (wfPhase(snap.status) < wfPhase(currentStatus) && !resumed) return
   _lastSseTs = snap._ts || Date.now()
   // 合并关键字段到本地状态，立即反映在 UI 上
   //
@@ -617,6 +646,27 @@ async function terminateWorkflow() {
   }
 }
 
+async function resumeWorkflow() {
+  if (!props.workflowId || resuming.value || workflow.value?.status !== 'terminated') return
+  resuming.value = true
+  try {
+    await workflowApi.resume(props.workflowId)
+    workflow.value = {
+      ...(workflow.value || {}),
+      status: 'running',
+      error: '',
+      analyzeMessage: ''
+    }
+    MessagePlugin.success('工作流已恢复')
+    await tick()
+    if (!isTerminal.value) startLive()
+  } catch (e) {
+    MessagePlugin.error(`恢复失败：${e.message || e}`)
+  } finally {
+    resuming.value = false
+  }
+}
+
 async function retry(node) {
   retrying.value = node.id
   try {
@@ -715,12 +765,14 @@ onBeforeUnmount(() => {
   color: var(--bp-warning);
   font-variant-numeric: tabular-nums;
 }
-.wf-terminate {
+.wf-terminate,
+.wf-resume {
   flex-shrink: 0;
   display: inline-flex;
   align-items: center;
 }
-.wf-terminate :deep(.t-button) {
+.wf-terminate :deep(.t-button),
+.wf-resume :deep(.t-button) {
   padding: 0 6px;
   height: 24px;
   font-size: 12px;

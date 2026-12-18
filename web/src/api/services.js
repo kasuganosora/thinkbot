@@ -817,6 +817,11 @@ export const workflowApi = {
   terminate(wfId) {
     if (USE_MOCK) return mockResolve(() => ({ workflowId: wfId, status: 'terminated' }))
     return request('POST', `/api/workflows/${wfId}/terminate`)
+  },
+  // POST /api/workflows/:id/resume → { workflowId, status: 'running' }
+  resume(wfId) {
+    if (USE_MOCK) return mockResolve(() => ({ workflowId: wfId, status: 'running' }))
+    return request('POST', `/api/workflows/${wfId}/resume`)
   }
 }
 

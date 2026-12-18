@@ -292,6 +292,43 @@ func (s *Server) handleTerminateWorkflow(c *gin.Context) {
 	OK(c, gin.H{"workflowId": wfID, "status": "terminated"})
 }
 
+// handleResumeWorkflow continues a stopped workflow from its unfinished nodes.
+// POST /api/workflows/:wfId/resume
+//
+// Completed nodes are kept. A workflow that is already running, analyzing, or
+// completed returns 409. An unknown id returns 404.
+//
+// @Summary      Resume a workflow
+// @Description  Continues a terminated, failed, or interrupted workflow. Completed nodes are kept; unfinished nodes return to pending. Running, analyzing, or completed workflows return 409.
+// @Tags         Workflow
+// @Produce      json
+// @Param        wfId  path  string  true  "Workflow ID"
+// @Success      200   {object}  Response
+// @Failure      400   {object}  Response
+// @Failure      404   {object}  Response
+// @Failure      409   {object}  Response
+// @Security     CookieAuth
+// @Router       /api/workflows/{wfId}/resume [post]
+func (s *Server) handleResumeWorkflow(c *gin.Context) {
+	wfID := c.Param("wfId")
+	if strings.TrimSpace(wfID) == "" {
+		Fail(c, errs.BadRequest("workflow id is required"))
+		return
+	}
+
+	mgr, err := s.workflowSvc.Manager()
+	if err != nil {
+		Fail(c, errs.Wrap(err, "workflow engine not available"))
+		return
+	}
+	if err := mgr.Resume(wfID); err != nil {
+		Fail(c, errs.Wrap(err, "failed to resume workflow"))
+		return
+	}
+	auditLog(c, s.logger, "resume_workflow", "workflow", wfID)
+	OK(c, gin.H{"workflowId": wfID, "status": "running"})
+}
+
 // handleRetryWorkflowNode 重试工作流中的指定节点。
 // POST /api/workflows/:wfId/nodes/:nodeId/retry
 //
