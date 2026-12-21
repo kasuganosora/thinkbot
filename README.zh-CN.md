@@ -6,13 +6,11 @@
 
 <h1 align="center">thinkbot</h1>
 
-<p align="center">
-  <img src="https://img.shields.io/badge/Go-1.27+-00ADD8?style=flat-square&logo=go&logoColor=white" alt="Go 1.27+" />
-  <img src="https://img.shields.io/badge/Docker-compose-2496ED?style=flat-square&logo=docker&logoColor=white" alt="Docker compose" />
-  <img src="https://img.shields.io/github/license/kasuganosora/thinkbot?style=flat-square" alt="License" />
-  <img src="https://img.shields.io/github/stars/kasuganosora/thinkbot?style=flat-square" alt="Stars" />
-  <img src="https://img.shields.io/github/last-commit/kasuganosora/thinkbot?style=flat-square" alt="Last commit" />
-</p>
+<div align="center">
+
+<img src="https://img.shields.io/badge/Go-1.27+-00ADD8?style=flat-square&logo=go&logoColor=white" alt="Go 1.27+" /> <img src="https://img.shields.io/badge/Docker-compose-2496ED?style=flat-square&logo=docker&logoColor=white" alt="Docker compose" /> [![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](https://github.com/the-shop/mitnc/blob/main/LICENSE) <img src="https://img.shields.io/github/stars/kasuganosora/thinkbot?style=flat-square" alt="Stars" /> <img src="https://img.shields.io/github/last-commit/kasuganosora/thinkbot?style=flat-square" alt="Last commit" />
+
+</div>
 
 <p align="center">
   <b>服务器出了问题，它第一个找到你——而且你可以直接跟它聊这个问题。</b><br/>
@@ -250,4 +248,4 @@ docker compose up -d --build
 
 ## License
 
-MIT
+MITNC-1.0
