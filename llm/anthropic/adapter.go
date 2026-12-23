@@ -175,15 +175,14 @@ func (c *Client) DoStream(ctx context.Context, params llm.GenerateParams) (*llm.
 				}
 				idx := *event.Index
 				if stc, ok := pendingToolCalls[idx]; ok && !stc.finished {
-					var input any
-					if stc.args != "" {
-						_ = json.Unmarshal([]byte(stc.args), &input)
-					}
+					input, rawArgs, parseErr := llm.ParseToolCallArgs(stc.args)
 					send(&llm.ToolInputEndPart{ID: stc.id})
 					send(&llm.StreamToolCallPart{
-						ToolCallID: stc.id,
-						ToolName:   stc.name,
-						Input:      input,
+						ToolCallID:     stc.id,
+						ToolName:       stc.name,
+						Input:          input,
+						RawArguments:   rawArgs,
+						ArgsParseError: parseErr,
 					})
 					stc.finished = true
 				}
@@ -241,15 +240,14 @@ func (c *Client) DoStream(ctx context.Context, params llm.GenerateParams) (*llm.
 		// Flush any pending tool calls (e.g. stream ended before EventContentBlockStop)
 		for _, stc := range pendingToolCalls {
 			if !stc.finished {
-				var input any
-				if stc.args != "" {
-					_ = json.Unmarshal([]byte(stc.args), &input)
-				}
+				input, rawArgs, parseErr := llm.ParseToolCallArgs(stc.args)
 				send(&llm.ToolInputEndPart{ID: stc.id})
 				send(&llm.StreamToolCallPart{
-					ToolCallID: stc.id,
-					ToolName:   stc.name,
-					Input:      input,
+					ToolCallID:     stc.id,
+					ToolName:       stc.name,
+					Input:          input,
+					RawArguments:   rawArgs,
+					ArgsParseError: parseErr,
 				})
 				stc.finished = true
 			}
@@ -601,14 +599,13 @@ func anthropicResponseToResult(resp *MessageResponse) *llm.GenerateResult {
 			}
 		case ContentTypeToolUse:
 			hasToolCall = true
-			var input any
-			if len(block.Input) > 0 {
-				_ = json.Unmarshal(block.Input, &input)
-			}
+			input, rawArgs, parseErr := llm.ParseToolCallArgs(string(block.Input))
 			result.ToolCalls = append(result.ToolCalls, llm.ToolCall{
-				ToolCallID: block.ID,
-				ToolName:   block.Name,
-				Input:      input,
+				ToolCallID:     block.ID,
+				ToolName:       block.Name,
+				Input:          input,
+				RawArguments:   rawArgs,
+				ArgsParseError: parseErr,
 			})
 		}
 	}

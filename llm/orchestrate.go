@@ -757,9 +757,11 @@ func OrchestrateStream(ctx context.Context, prov Provider, cfg *OrchestrateConfi
 					}
 				case *StreamToolCallPart:
 					stepToolCalls = append(stepToolCalls, ToolCall{
-						ToolCallID: p.ToolCallID,
-						ToolName:   p.ToolName,
-						Input:      p.Input,
+						ToolCallID:     p.ToolCallID,
+						ToolName:       p.ToolName,
+						Input:          p.Input,
+						RawArguments:   p.RawArguments,
+						ArgsParseError: p.ArgsParseError,
 					})
 				case *FinishStepPart:
 					stepUsage = p.Usage
@@ -1200,10 +1202,16 @@ func buildStepMessages(text, reasoning string, reasoningMeta map[string]any, too
 	}
 	for _, tc := range toolCalls {
 		// LLM 可能把从记忆/工具结果里读到的明文直接写进参数，回灌前统一遮蔽。
+		// 参数解析失败时 tc.Input 为 nil；回灌为 {} 避免下一轮向 OpenAI/Grok 发送 "null"
+		// 或向 Anthropic 省略 tool_use.input 导致 HTTP 400。
+		replayInput := tc.Input
+		if replayInput == nil && tc.ArgsParseError != "" {
+			replayInput = map[string]any{}
+		}
 		assistantParts = append(assistantParts, ToolCallPart{
 			ToolCallID: tc.ToolCallID,
 			ToolName:   tc.ToolName,
-			Input:      vault.RedactValue(tc.Input),
+			Input:      vault.RedactValue(replayInput),
 		})
 	}
 
@@ -1322,6 +1330,33 @@ func executeTools(
 		// before approval and execution.
 		if msg := guard.precheck(tc, seenThisStep); msg != "" {
 			results[i] = ToolResultPart{ToolCallID: tc.ToolCallID, ToolName: tc.ToolName, Result: msg, IsError: true}
+			refused[i] = true
+			continue
+		}
+		// Malformed tool arguments: never execute or prompt for approval with
+		// silently nil/corrupted arguments. Redact raw input before truncating.
+		if tc.ArgsParseError != "" {
+			redactedRaw := secret.Default().Redact(tc.RawArguments)
+			snippet := truncateRunes(redactedRaw, maxToolArgRawSnippetRunes)
+			parseErr := fmt.Errorf("invalid JSON arguments for tool %q: %s (raw prefix: %q). Fix the JSON syntax and call the tool again with valid JSON arguments.",
+				tc.ToolName, secret.Default().Redact(tc.ArgsParseError), snippet)
+			resultText := ToolErrorText(parseErr)
+			if notice := guard.recordParseError(tc.ToolName); notice != "" {
+				resultText += "\n\n" + notice
+			}
+			if sendProgress != nil {
+				sendProgress(&StreamToolErrorPart{
+					ToolCallID: tc.ToolCallID,
+					ToolName:   tc.ToolName,
+					Error:      parseErr,
+				})
+			}
+			results[i] = ToolResultPart{
+				ToolCallID: tc.ToolCallID,
+				ToolName:   tc.ToolName,
+				Result:     resultText,
+				IsError:    true,
+			}
 			refused[i] = true
 			continue
 		}

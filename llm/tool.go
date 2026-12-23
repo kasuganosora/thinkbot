@@ -176,9 +176,11 @@ type Tool struct {
 
 // ToolCall represents a tool invocation requested by the model.
 type ToolCall struct {
-	ToolCallID string `json:"toolCallId"`
-	ToolName   string `json:"toolName"`
-	Input      any    `json:"input"`
+	ToolCallID     string `json:"toolCallId"`
+	ToolName       string `json:"toolName"`
+	Input          any    `json:"input"`
+	RawArguments   string `json:"rawArguments,omitempty"`
+	ArgsParseError string `json:"argsParseError,omitempty"`
 }
 
 // ToolResult holds the output of a tool execution.
