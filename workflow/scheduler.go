@@ -410,7 +410,7 @@ func (s *Scheduler) runNode(ctx context.Context, node *DAGNode) {
 		effectiveTask := assembleNodeTask(taskContext, reconcileNotice, originalTask)
 
 		execNode := s.nodeExecCopy(node, effectiveTask)
-		execCtx, flushed := s.withNodeWriteFlush(ctx, node)
+		execCtx, flushed := s.withNodeWriteFlush(s.withNodeOutputReader(ctx), node)
 		var execResult string
 		var err error
 		if loopFb != "" {
@@ -600,6 +600,16 @@ func (s *Scheduler) withNodeWriteFlush(ctx context.Context, node *DAGNode) (cont
 	return withWriteFlushHook(ctx, hook), &fired
 }
 
+// withNodeOutputReader 向节点执行/审查上下文注入线程安全的只读工作流节点输出读取器，
+// 供 read_node_output 工具分页读取被截断的上游产出。
+func (s *Scheduler) withNodeOutputReader(ctx context.Context) context.Context {
+	return withNodeOutputReader(ctx, func(nodeID string, offset, limit int) (*NodeOutputPage, error) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return ReadNodeOutput(s.wf, nodeID, offset, limit)
+	})
+}
+
 // syncExecNodeWrites 在测试使用自定义 mock NodeExecutor（未经过 writeRecorder/flushHook）
 // 且直接改写了 execNode.WrittenOps 时，将其变更安全同步回真实节点。
 func (s *Scheduler) syncExecNodeWrites(node, execNode *DAGNode) {
@@ -677,7 +687,7 @@ func (s *Scheduler) reviewWithInfraRetry(ctx context.Context, node *DAGNode, pro
 		}
 
 		execNode := s.nodeExecCopy(node, node.Task)
-		revCtx, flushed := s.withNodeWriteFlush(ctx, node)
+		revCtx, flushed := s.withNodeWriteFlush(s.withNodeOutputReader(ctx), node)
 		res, err := s.executor.Review(revCtx, execNode, product)
 		if !flushed.Load() {
 			s.syncExecNodeWrites(node, execNode)
@@ -890,7 +900,7 @@ func (s *Scheduler) reviewLoop(ctx context.Context, node *DAGNode, initialResult
 		// 带反馈重新执行（buildIterationTask 内部会再清洗一次；
 		// 清洗幂等，重复无害，且保证任何调用路径都不会漏洗）
 		execNode := s.nodeExecCopy(node, node.Task)
-		fbCtx, flushed := s.withNodeWriteFlush(ctx, node)
+		fbCtx, flushed := s.withNodeWriteFlush(s.withNodeOutputReader(ctx), node)
 		newResult, execErr := s.executor.ExecuteWithFeedback(fbCtx, execNode, result, fbClean.Cleaned)
 		if !flushed.Load() {
 			s.syncExecNodeWrites(node, execNode)

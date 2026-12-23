@@ -130,6 +130,17 @@ func (m *SubAgentManager) SetToolResolver(toolMgr *tools.ToolManager, base tools
 	m.baseCtx = base
 }
 
+// HasToolResolver reports whether a ToolManager is configured on this manager so
+// delegated subagents run with a tool-calling loop.
+func (m *SubAgentManager) HasToolResolver() bool {
+	if m == nil {
+		return false
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.toolMgr != nil
+}
+
 // SetDefaultToolSteps 设置带工具执行回路时的默认最大 LLM 步数预算（0 = 包默认）。
 // 应在 Delegate/DelegateMany/Spawn 调用前设置。
 func (m *SubAgentManager) SetDefaultToolSteps(n int) {

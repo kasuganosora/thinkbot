@@ -192,6 +192,17 @@ func (e *Executor) toolsForNode(node *DAGNode) []string {
 	return tools
 }
 
+// nodeDelegateOpts 构造节点 SubAgent 的委托选项。
+// 仅当上层注入了只读节点读取器且 SubAgentManager 已配置 ToolManager（即本节点运行在工具回路）时，
+// 才附加 read_node_output 工具——纯 LLM 场景不额外注入工具，避免改变纯文本单测与轻量调用行为。
+func (e *Executor) nodeDelegateOpts(ctx context.Context, node *DAGNode, nudge string) []subagent.Option {
+	opts := append(nodeStepGuards(nudge), subagent.WithToolAllowlist(e.toolsForNode(node)...))
+	if reader := nodeOutputReaderFromContext(ctx); reader != nil && e.saMgr != nil && e.saMgr.HasToolResolver() {
+		opts = append(opts, subagent.WithTools(newReadNodeOutputTool(reader)))
+	}
+	return opts
+}
+
 // Execute 通过 SubAgent 执行节点任务，返回产物文本。
 // 自动注入已完成的依赖节点的产物作为上下文，提升 SubAgent 输出质量。
 func (e *Executor) Execute(ctx context.Context, node *DAGNode) (string, error) {
@@ -210,8 +221,7 @@ func (e *Executor) Execute(ctx context.Context, node *DAGNode) (string, error) {
 	flushHook := writeFlushHookFromContext(ctx)
 	rec := newWriteRecorderWithFlush(flushHook, writeFlushDebounce)
 	result, err := e.saMgr.DelegateStream(e.withNodeContext(ctx, node, rec), node.SystemPrompt, node.Task,
-		append(nodeStepGuards(nodeExecBudgetNudge),
-			subagent.WithToolAllowlist(e.toolsForNode(node)...))...)
+		e.nodeDelegateOpts(ctx, node, nodeExecBudgetNudge)...)
 	e.finishNodeWrites(node, rec, flushHook)
 	if err != nil {
 		span.RecordError(err)
@@ -341,8 +351,7 @@ func (e *Executor) ExecuteWithFeedback(ctx context.Context, node *DAGNode, prevR
 	flushHook := writeFlushHookFromContext(ctx)
 	rec := newWriteRecorderWithFlush(flushHook, writeFlushDebounce)
 	result, err := e.saMgr.DelegateStream(e.withNodeContext(ctx, node, rec), node.SystemPrompt, task,
-		append(nodeStepGuards(nodeExecBudgetNudge),
-			subagent.WithToolAllowlist(e.toolsForNode(node)...))...)
+		e.nodeDelegateOpts(ctx, node, nodeExecBudgetNudge)...)
 	e.finishNodeWrites(node, rec, flushHook)
 	if err != nil {
 		span.RecordError(err)
@@ -416,8 +425,7 @@ func (e *Executor) Review(ctx context.Context, node *DAGNode, product string) (*
 	flushHook := writeFlushHookFromContext(ctx)
 	rec := newWriteRecorderWithFlush(flushHook, writeFlushDebounce)
 	raw, err := e.saMgr.DelegateStream(e.withNodeContext(ctx, node, rec), reviewPrompt, reviewTask,
-		append(nodeStepGuards(nodeReviewBudgetNudge),
-			subagent.WithToolAllowlist(e.toolsForNode(node)...))...)
+		e.nodeDelegateOpts(ctx, node, nodeReviewBudgetNudge)...)
 	e.finishNodeWrites(node, rec, flushHook)
 	if err != nil {
 		span.RecordError(err)
