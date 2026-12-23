@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/kasuganosora/thinkbot/agent/outbound"
 	"github.com/kasuganosora/thinkbot/util/errs"
@@ -148,10 +149,17 @@ func resetUnfinishedNodes(wf *Workflow) int {
 	if wf == nil {
 		return 0
 	}
+	now := time.Now()
 	reset := 0
 	for _, n := range wf.Nodes {
 		if n == nil || n.Status == NodeCompleted {
 			continue
+		}
+		// 仅对确实启动过且被打断的节点打标（running/reviewing，或 Terminate 期间带 StartedAt
+		// 被标为 skipped 的节点）；从未启动的 ready / 未启动 skipped 不打标。
+		// 必须在下方清空 StartedAt 之前调用。
+		if n.Status == NodeRunning || n.Status == NodeReviewing || (n.Status == NodeSkipped && n.StartedAt != nil) {
+			markInterrupted(n, now)
 		}
 		n.Status = NodePending
 		n.Error = ""

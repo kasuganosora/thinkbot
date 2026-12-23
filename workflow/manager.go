@@ -960,9 +960,14 @@ func (m *Manager) recover(ctx context.Context) (*RecoveryResult, error) {
 			}
 		}
 		resetCount := 0
+		now := time.Now()
 		for _, n := range wf.Nodes {
 			if !n.Status.IsTerminal() && n.Status != NodePending {
-				// running/reviewing/ready → pending（执行被中断）
+				// running/reviewing 确实已启动并被打断，必须在清空 StartedAt 前打标；
+				// ready 从未启动，不打标。
+				if n.Status == NodeRunning || n.Status == NodeReviewing {
+					markInterrupted(n, now)
+				}
 				n.Status = NodePending
 				n.Error = ""
 				n.RetryCount = 0

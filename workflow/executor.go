@@ -207,11 +207,12 @@ func (e *Executor) Execute(ctx context.Context, node *DAGNode) (string, error) {
 
 	// 写操作记录：失败时也保留——节点可能在失败前已经改过文件，
 	// 那些写入同样是冲突检测的対象。
-	rec := newWriteRecorder()
+	flushHook := writeFlushHookFromContext(ctx)
+	rec := newWriteRecorderWithFlush(flushHook, writeFlushDebounce)
 	result, err := e.saMgr.DelegateStream(e.withNodeContext(ctx, node, rec), node.SystemPrompt, node.Task,
 		append(nodeStepGuards(nodeExecBudgetNudge),
 			subagent.WithToolAllowlist(e.toolsForNode(node)...))...)
-	e.recordWrittenPaths(node, rec)
+	e.finishNodeWrites(node, rec, flushHook)
 	if err != nil {
 		span.RecordError(err)
 		return "", annotateHardKill(errs.Wrapf(err, "node %q execution failed", node.ID), node)
@@ -284,6 +285,18 @@ func (e *Executor) recordWrittenPaths(node *DAGNode, rec *writeRecorder) {
 	}
 }
 
+// finishNodeWrites 停止防抖落盘定时器并刷出剩余写操作：
+//   - 若 Scheduler 注入了 flushHook，则把尚未刷出的增量写入交给 flushHook 持锁合并落盘，
+//     同时把本次全量写入合并到私有执行副本 node.WrittenOps，供 annotateHardKill 读取；
+//   - 若无 flushHook（直接调用 Executor 的单测/轻量路径），直接合并到 node.WrittenOps。
+func (e *Executor) finishNodeWrites(node *DAGNode, rec *writeRecorder, flushHook writeFlushHook) {
+	remaining := rec.closeAndDrain()
+	if flushHook != nil && len(remaining) > 0 {
+		flushHook(remaining)
+	}
+	e.recordWrittenPaths(node, rec)
+}
+
 // ExecuteWithFeedback 带上一轮产物和审查意见重新执行节点任务。
 // 迭代模式下，SubAgent 输入 = 原始任务 + 上一轮产物 + 审查意见。
 func (e *Executor) ExecuteWithFeedback(ctx context.Context, node *DAGNode, prevResult, feedback string) (string, error) {
@@ -325,11 +338,12 @@ func (e *Executor) ExecuteWithFeedback(ctx context.Context, node *DAGNode, prevR
 
 	logger.Debugw("re-executing node with feedback", "feedback_len", len(feedback))
 
-	rec := newWriteRecorder()
+	flushHook := writeFlushHookFromContext(ctx)
+	rec := newWriteRecorderWithFlush(flushHook, writeFlushDebounce)
 	result, err := e.saMgr.DelegateStream(e.withNodeContext(ctx, node, rec), node.SystemPrompt, task,
 		append(nodeStepGuards(nodeExecBudgetNudge),
 			subagent.WithToolAllowlist(e.toolsForNode(node)...))...)
-	e.recordWrittenPaths(node, rec)
+	e.finishNodeWrites(node, rec, flushHook)
 	if err != nil {
 		span.RecordError(err)
 		return "", annotateHardKill(errs.Wrapf(err, "node %q re-execution failed", node.ID), node)
@@ -399,11 +413,12 @@ func (e *Executor) Review(ctx context.Context, node *DAGNode, product string) (*
 	// 强行降档会改变现有行为。档位收紧由 Analyzer 声明驱动，不在这里隐式做。
 	// Review 也注入 recorder：审查过程理论上只读，但工具档位允许时
 	// 它也可能写文件——那同样是并发风险的一部分，不该漏记。
-	rec := newWriteRecorder()
+	flushHook := writeFlushHookFromContext(ctx)
+	rec := newWriteRecorderWithFlush(flushHook, writeFlushDebounce)
 	raw, err := e.saMgr.DelegateStream(e.withNodeContext(ctx, node, rec), reviewPrompt, reviewTask,
 		append(nodeStepGuards(nodeReviewBudgetNudge),
 			subagent.WithToolAllowlist(e.toolsForNode(node)...))...)
-	e.recordWrittenPaths(node, rec)
+	e.finishNodeWrites(node, rec, flushHook)
 	if err != nil {
 		span.RecordError(err)
 		return nil, annotateHardKill(errs.Wrapf(err, "node %q review failed", node.ID), node)

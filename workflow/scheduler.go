@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.opentelemetry.io/otel/attribute"
@@ -390,25 +391,37 @@ func (s *Scheduler) runNode(ctx context.Context, node *DAGNode) {
 		if s.isTerminated() {
 			return errs.New("workflow terminated")
 		}
-		// 注入上游结果上下文（编译后的 Workflow 自动生效）
-		// 注意：不修改 node.Task 以避免重试时累加
+		// 在锁内读取上游结果、原始任务、中断标记与历史写入，构造私有执行副本，
+		// 避免无锁原地修改 node.Task 与并发 persist()/cloneWorkflow 发生 data race，
+		// 也避免把大段上下文或对账提示误持久化回 node.Task。
+		s.mu.Lock()
 		taskContext := BuildUpstreamContext(s.wf, node)
-		effectiveTask := node.Task
-		if taskContext != "" {
-			effectiveTask = taskContext
-		}
-		// 用含上游上下文的临时 task 执行，不改变 node 本身
 		originalTask := node.Task
-		node.Task = effectiveTask
+		interruptedRuns := node.InterruptedRuns
+		var interruptedAt *time.Time
+		if node.InterruptedAt != nil {
+			t := *node.InterruptedAt
+			interruptedAt = &t
+		}
+		priorWrites := effectivePriorWrites(node)
+		s.mu.Unlock()
+
+		reconcileNotice := buildReconciliationNotice(interruptedRuns, interruptedAt, priorWrites, originalTask, taskContext)
+		effectiveTask := assembleNodeTask(taskContext, reconcileNotice, originalTask)
+
+		execNode := s.nodeExecCopy(node, effectiveTask)
+		execCtx, flushed := s.withNodeWriteFlush(ctx, node)
 		var execResult string
 		var err error
 		if loopFb != "" {
 			// 目标模式闭环：带上一轮审查意见重跑（prevResult 传空，意见即修复依据）
-			execResult, err = s.executor.ExecuteWithFeedback(ctx, node, "", loopFb)
+			execResult, err = s.executor.ExecuteWithFeedback(execCtx, execNode, "", loopFb)
 		} else {
-			execResult, err = s.executor.Execute(ctx, node)
+			execResult, err = s.executor.Execute(execCtx, execNode)
 		}
-		node.Task = originalTask // 恢复原始 task
+		if !flushed.Load() {
+			s.syncExecNodeWrites(node, execNode)
+		}
 		if err != nil {
 			return err
 		}
@@ -558,15 +571,57 @@ func (s *Scheduler) runNode(ctx context.Context, node *DAGNode) {
 	// 写冲突检测由函数开头的 defer 统一执行（覆盖所有出口，不只是成功路径）。
 }
 
+// nodeExecCopy 在持锁下构造传给 Executor 的浅拷贝，隔离 task 拼接与私有 WrittenOps，
+// 避免与并发 persist()/cloneWorkflow 发生数据竞争。
+func (s *Scheduler) nodeExecCopy(node *DAGNode, effectiveTask string) *DAGNode {
+	s.mu.Lock()
+	cp := *node
+	cp.WrittenOps = cloneWrittenOps(node.WrittenOps)
+	cp.PriorWrites = cloneWrittenOps(node.PriorWrites)
+	s.mu.Unlock()
+	cp.Task = effectiveTask
+	return &cp
+}
+
+// withNodeWriteFlush 为节点执行绑定增量写操作落盘钩子：每当 writeRecorder 防抖刷新
+// 或执行收尾 drain 时，持锁将增量写入合并到 node.WrittenOps 并立即 persist()。
+func (s *Scheduler) withNodeWriteFlush(ctx context.Context, node *DAGNode) (context.Context, *atomic.Bool) {
+	var fired atomic.Bool
+	hook := func(delta map[string][]string) {
+		if len(delta) == 0 {
+			return
+		}
+		fired.Store(true)
+		s.mu.Lock()
+		node.WrittenOps = mergeWrittenOps(node.WrittenOps, delta)
+		s.mu.Unlock()
+		s.persist()
+	}
+	return withWriteFlushHook(ctx, hook), &fired
+}
+
+// syncExecNodeWrites 在测试使用自定义 mock NodeExecutor（未经过 writeRecorder/flushHook）
+// 且直接改写了 execNode.WrittenOps 时，将其变更安全同步回真实节点。
+func (s *Scheduler) syncExecNodeWrites(node, execNode *DAGNode) {
+	if execNode == nil || len(execNode.WrittenOps) == 0 {
+		return
+	}
+	s.mu.Lock()
+	if len(execNode.WrittenOps) > len(node.WrittenOps) {
+		node.WrittenOps = cloneWrittenOps(execNode.WrittenOps)
+	}
+	s.mu.Unlock()
+}
+
 // detectAndReportWriteConflicts 检测并上报本节点与其他节点之间的写路径冲突。
 //
 // 调用方必须已释放 s.mu（本函数内部会加锁）。
 func (s *Scheduler) detectAndReportWriteConflicts(ctx context.Context, node *DAGNode) {
+	s.mu.Lock()
 	if len(node.WrittenOps) == 0 {
+		s.mu.Unlock()
 		return
 	}
-
-	s.mu.Lock()
 	conflicts := s.wf.detectWriteConflicts()
 	s.wf.WriteConflicts = conflicts
 	s.mu.Unlock()
@@ -621,7 +676,12 @@ func (s *Scheduler) reviewWithInfraRetry(ctx context.Context, node *DAGNode, pro
 			return nil, errs.New("terminated during review")
 		}
 
-		res, err := s.executor.Review(ctx, node, product)
+		execNode := s.nodeExecCopy(node, node.Task)
+		revCtx, flushed := s.withNodeWriteFlush(ctx, node)
+		res, err := s.executor.Review(revCtx, execNode, product)
+		if !flushed.Load() {
+			s.syncExecNodeWrites(node, execNode)
+		}
 		if err == nil {
 			if attempt > 1 {
 				s.logger.Infow("review succeeded after infra retry",
@@ -829,7 +889,12 @@ func (s *Scheduler) reviewLoop(ctx context.Context, node *DAGNode, initialResult
 
 		// 带反馈重新执行（buildIterationTask 内部会再清洗一次；
 		// 清洗幂等，重复无害，且保证任何调用路径都不会漏洗）
-		newResult, execErr := s.executor.ExecuteWithFeedback(ctx, node, result, fbClean.Cleaned)
+		execNode := s.nodeExecCopy(node, node.Task)
+		fbCtx, flushed := s.withNodeWriteFlush(ctx, node)
+		newResult, execErr := s.executor.ExecuteWithFeedback(fbCtx, execNode, result, fbClean.Cleaned)
+		if !flushed.Load() {
+			s.syncExecNodeWrites(node, execNode)
+		}
 		if execErr != nil {
 			return result, errs.Wrapf(execErr, "re-execution failed at iteration %d", iter+1)
 		}

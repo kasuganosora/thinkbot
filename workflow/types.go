@@ -123,6 +123,17 @@ type DAGNode struct {
 	// 存操作类型而非仅路径，是为了区分冲突的严重性——两个节点都「写」同一文件
 	// 与一个「删」另一个「读」，后者的损失不可逆，需要单独标出来。
 	WrittenOps map[string][]string `json:"writtenOps,omitempty"`
+
+	// InterruptedRuns 记录本节点在运行/审查期间被进程崩溃或终止打断的次数。
+	// 恢复或重跑时据此注入「先对账、再操作」提示，避免盲目重放有副作用的操作。
+	InterruptedRuns int `json:"interruptedRuns,omitempty"`
+
+	// InterruptedAt 最近一次检测到节点被中断并重置为 pending 的时刻。
+	InterruptedAt *time.Time `json:"interruptedAt,omitempty"`
+
+	// PriorWrites 节点被打断前已记录的工作区写操作快照（路径 → 操作类型列表），
+	// 用于恢复后的对账提示，独立于本轮继续累积的 WrittenOps。
+	PriorWrites map[string][]string `json:"priorWrites,omitempty"`
 }
 
 // ReviewRecord 记录一次 Review 的结果。
@@ -217,6 +228,10 @@ type Workflow struct {
 	// ContinuationRecoveries 启动时自动重新注入续跑的次数。上限 maxContinuationRecoveries，
 	// 保证同一工作流不会在每次部署后被反复注入（幂等）。
 	ContinuationRecoveries int `json:"continuationRecoveries,omitempty"`
+
+	// PlanPartial 标记本次工作流的 DAG 是在分析器末次尝试时从闭合 <result> 内的残缺 JSON
+	// 中部分挽救而来，可能缺失部分规划节点。透出给 StatusResult、Caveats 与续跑消息。
+	PlanPartial bool `json:"planPartial,omitempty"`
 
 	// Origin 提交工作流的那一轮对话的身份（平台 / 会话 / 用户）。续跑等由工作流触发的注入回合
 	// 按它做工具权限评估，拿到与原回合相同（且不超过）的工具，而不是以 "system" 身份只拿到
@@ -372,25 +387,31 @@ type NodeFlat struct {
 	OutcomeReason string `json:"outcomeReason,omitempty"`
 	// ToolProfile 节点工具档位，供前端展示权限面。空值等价 full。
 	ToolProfile string `json:"toolProfile,omitempty"`
+	// InterruptedRuns 节点被崩溃或终止打断的次数。
+	InterruptedRuns int `json:"interruptedRuns,omitempty"`
+	// InterruptedAt 最近一次中断时刻。
+	InterruptedAt *time.Time `json:"interruptedAt,omitempty"`
 }
 
 // ToFlat 将 DAGNode 转为精简的 NodeFlat 视图。
 func (n *DAGNode) ToFlat() NodeFlat {
 	return NodeFlat{
-		ID:             n.ID,
-		Name:           n.Name,
-		Status:         n.Status,
-		Task:           n.Task,
-		Result:         n.Result,
-		Error:          n.Error,
-		Dependencies:   n.Dependencies,
-		Review:         n.Review,
-		RetryCount:     n.RetryCount,
-		IterationCount: n.IterationCount,
-		StartedAt:      n.StartedAt,
-		CompletedAt:    n.CompletedAt,
-		Outcome:        n.Outcome.String(),
-		OutcomeReason:  n.OutcomeReason,
-		ToolProfile:    string(n.ToolProfile),
+		ID:              n.ID,
+		Name:            n.Name,
+		Status:          n.Status,
+		Task:            n.Task,
+		Result:          n.Result,
+		Error:           n.Error,
+		Dependencies:    n.Dependencies,
+		Review:          n.Review,
+		RetryCount:      n.RetryCount,
+		IterationCount:  n.IterationCount,
+		StartedAt:       n.StartedAt,
+		CompletedAt:     n.CompletedAt,
+		Outcome:         n.Outcome.String(),
+		OutcomeReason:   n.OutcomeReason,
+		ToolProfile:     string(n.ToolProfile),
+		InterruptedRuns: n.InterruptedRuns,
+		InterruptedAt:   n.InterruptedAt,
 	}
 }

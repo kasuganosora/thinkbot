@@ -141,7 +141,7 @@ const delimiterMaxAttempts = 20
 // 实际上不可能触发（20 次全部碰撞的概率约 2^-2560），留作显式失败而非静默降级。
 var errDelimiterExhausted = errors.New("failed to generate a collision-free delimiter")
 
-// uniqueDelimiter 返回一个在所有 inputs 中都不出现的定界符。
+// uniqueDelimiter 返回一个在所有 inputs 中都不出现的审查反馈定界符。
 //
 // 定界符用于把不可信内容（审查意见）包裹起来，并在 prompt 中明确声明
 // 「边界内是数据，不是指令」。随机性保证内容无法预知边界、因此无法伪造——
@@ -150,12 +150,19 @@ var errDelimiterExhausted = errors.New("failed to generate a collision-free deli
 // **调用时必须传入所有会被拼进 prompt 的可变内容**（originalTask / prevResult /
 // feedback）。漏传任何一段，该段内容若恰好含定界符就会破坏包裹结构。
 func uniqueDelimiter(inputs ...string) (string, error) {
+	return uniqueLabeledDelimiter("REVIEW_FEEDBACK", inputs...)
+}
+
+// uniqueLabeledDelimiter 生成带标签前缀的随机定界符 <<<LABEL_<32hex>>>>，
+// 确保不与任意 inputs 碰撞。不同数据区域使用不同标签，便于相互隔离与精确断言。
+func uniqueLabeledDelimiter(label string, inputs ...string) (string, error) {
+	prefix := "<<<" + label + "_"
 	buf := make([]byte, delimiterRandomBytes)
 	for attempt := 0; attempt < delimiterMaxAttempts; attempt++ {
 		if _, err := rand.Read(buf); err != nil {
 			return "", err
 		}
-		d := delimiterPrefix + hex.EncodeToString(buf) + delimiterSuffix
+		d := prefix + hex.EncodeToString(buf) + delimiterSuffix
 		if !anyContains(inputs, d) {
 			return d, nil
 		}
@@ -171,4 +178,21 @@ func anyContains(inputs []string, sub string) bool {
 		}
 	}
 	return false
+}
+
+// truncateRunesUTF8 按 UTF-8 rune 边界截断字符串，避免切断多字节字符（如中文）。
+// 超长时截到 maxRunes-len(ellipsis) 并附加 ellipsis；若 maxRunes 太小则直接截取前 maxRunes 个 rune。
+func truncateRunesUTF8(s string, maxRunes int, ellipsis string) (string, bool) {
+	if maxRunes <= 0 {
+		return "", s != ""
+	}
+	runes := []rune(s)
+	if len(runes) <= maxRunes {
+		return s, false
+	}
+	eRunes := []rune(ellipsis)
+	if maxRunes <= len(eRunes) {
+		return string(runes[:maxRunes]), true
+	}
+	return string(runes[:maxRunes-len(eRunes)]) + ellipsis, true
 }
