@@ -104,15 +104,27 @@ func (s *gormDeferredApprovalStore) Load(ctx context.Context, approvalID string)
 	return &rec, nil
 }
 
+// ErrApprovalNotPending is returned by MarkResolved when the approval record
+// does not exist or is no longer in "pending" state (e.g., already resolved by
+// a concurrent caller).
+var ErrApprovalNotPending = errors.New("hitl: approval is not pending")
+
 func (s *gormDeferredApprovalStore) MarkResolved(ctx context.Context, approvalID, decision, reason string) error {
-	return s.db.WithContext(ctx).Model(&DeferredApproval{}).
-		Where("approval_id = ?", approvalID).
+	res := s.db.WithContext(ctx).Model(&DeferredApproval{}).
+		Where("approval_id = ? AND status = ?", approvalID, "pending").
 		Updates(map[string]any{
 			"status":            "resolved",
 			"resolved_decision": decision,
 			"resolved_reason":   reason,
 			"updated_at":        time.Now(),
-		}).Error
+		})
+	if res.Error != nil {
+		return res.Error
+	}
+	if res.RowsAffected == 0 {
+		return fmt.Errorf("%w: %s", ErrApprovalNotPending, approvalID)
+	}
+	return nil
 }
 
 // BuildDeferredApproval 从被 defer 的审批结果与原始入站消息构造持久化记录。
@@ -123,9 +135,11 @@ func BuildDeferredApproval(da *llm.ToolApprovalResult, msg core.Message) (*Defer
 	}
 	var inputJSON string
 	if da.Input != nil {
-		if b, err := json.Marshal(da.Input); err == nil {
-			inputJSON = string(b)
+		b, err := json.Marshal(da.Input)
+		if err != nil {
+			return nil, fmt.Errorf("hitl: marshal tool input failed: %w", err)
 		}
+		inputJSON = string(b)
 	}
 	return &DeferredApproval{
 		ApprovalID:  da.ApprovalID,

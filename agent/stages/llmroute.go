@@ -2279,6 +2279,17 @@ func (s *LLMStage) ResumeDeferredApproval(ctx context.Context, approvalID, decis
 	if store == nil {
 		return fmt.Errorf("hitl: no deferred approval store configured")
 	}
+
+	var dec llm.ToolApprovalDecision
+	switch decision {
+	case "approved":
+		dec = llm.ToolApprovalApproved
+	case "rejected":
+		dec = llm.ToolApprovalRejected
+	default:
+		return fmt.Errorf("hitl: invalid approval decision %q (must be \"approved\" or \"rejected\")", decision)
+	}
+
 	rec, err := store.Load(ctx, approvalID)
 	if err != nil {
 		return err
@@ -2286,30 +2297,33 @@ func (s *LLMStage) ResumeDeferredApproval(ctx context.Context, approvalID, decis
 	if rec == nil {
 		return fmt.Errorf("hitl: approval %s not found", approvalID)
 	}
-	if rec.Status == "resolved" {
-		return fmt.Errorf("hitl: approval %s already resolved", approvalID)
-	}
-	if err := store.MarkResolved(ctx, approvalID, decision, reason); err != nil {
-		return err
+	if rec.Status != "pending" {
+		return fmt.Errorf("%w: %s (status=%s)", ErrApprovalNotPending, approvalID, rec.Status)
 	}
 
-	// 重建原始入站消息（保留 Metadata / reply_target 等下游路由字段）。
+	// 计算规范化入参哈希并反序列化原始消息：若持久化记录损坏，先失败不提前改库状态。
+	inputHash, err := llm.CanonicalInputJSONHash(rec.InputJSON)
+	if err != nil {
+		return fmt.Errorf("hitl: invalid stored tool input for approval %s: %w", approvalID, err)
+	}
 	var msg core.Message
 	if err := json.Unmarshal([]byte(rec.MessageJSON), &msg); err != nil {
 		return fmt.Errorf("hitl: restore message failed: %w", err)
 	}
 
-	// 人类决策 → 按工具名预批准。
-	dec := llm.ToolApprovalApproved
-	if decision == "rejected" {
-		dec = llm.ToolApprovalRejected
+	// 原子消费 pending 状态（WHERE approval_id = ? AND status = 'pending'），
+	// 并发续跑仅首个调用者成功，其余直接收到 ErrApprovalNotPending。
+	if err := store.MarkResolved(ctx, approvalID, decision, reason); err != nil {
+		return err
 	}
+
+	// 人类决策 → 按「工具名 + 规范化入参哈希」单次绑定预批准。
 	pre := llm.PreApprovalMap{
-		rec.ToolName: {
+		rec.ToolName: llm.NewPreApprovalEntry(rec.ToolName, inputHash, llm.ToolApprovalResult{
 			Decision:   dec,
 			ApprovalID: approvalID,
 			Reason:     reason,
-		},
+		}),
 	}
 	rctx := llm.WithPreApproval(ctx, pre)
 

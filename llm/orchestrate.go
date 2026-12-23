@@ -205,15 +205,11 @@ func (e *ToolApprovalDeferredError) Is(target error) bool {
 
 // --- HITL 预批准（续跑注入） ---------------------------------------------------
 //
-// ResumeDeferredApproval 在续跑时把人类决策按「工具名」注入 context，使编排层在
-// 重新执行被 defer 的工具时直接采用该决策，而不再二次触发 ApprovalHandler 挂起。
-// 与 per-call 的 ApprovalHandler 正交：仅当 context 中存在预批准且命中工具名时才生效，
-// 默认路径（context 无预批准）行为完全不变。
+// ResumeDeferredApproval 在续跑时把人类决策按「工具名 + 规范化入参哈希」注入 context，
+// 使编排层在重新执行被 defer 的工具且入参完全一致时原子单次消费该决策，而不再二次挂起；
+// 参数不匹配、哈希为空或重复调用均回退到常规 ApprovalHandler。
 
 type ctxKeyPreApproval struct{}
-
-// PreApprovalMap 预批准表：键为工具名，值为人类对该工具的决策。
-type PreApprovalMap map[string]ToolApprovalResult
 
 // WithPreApproval 返回一个携带预批准表的 context。
 func WithPreApproval(ctx context.Context, m PreApprovalMap) context.Context {
@@ -1372,11 +1368,10 @@ func executeTools(
 				continue
 			}
 
-			// HITL 续跑：若 context 中携带针对该工具名的预批准，直接采用，
-			// 不再调用 ApprovalHandler（避免二次 defer 挂起）。默认路径无预批准，行为不变。
+			// HITL 续跑：若 context 中携带针对该工具名且规范化入参哈希一致的未消费预批准，
+			// 原子单次消费并采用该决策；参数不匹配、空哈希或已消费均回退到 ApprovalHandler。
 			if pre := PreApprovalFromContext(ctx); pre != nil {
-				if r, ok := pre[tc.ToolName]; ok {
-					approval := r
+				if approval, ok := pre.Consume(tc.ToolName, tc.Input); ok {
 					if approval.ToolName == "" {
 						approval.ToolName = tc.ToolName
 					}
