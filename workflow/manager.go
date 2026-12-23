@@ -431,9 +431,14 @@ func (m *Manager) analyzeAndRun(ctx context.Context, wf *Workflow, maxParallel i
 	// 避免长期停留在静态「分析中…」被误判为卡死。
 	onProgress := func(attempt int, phase string) {
 		m.mu.Lock()
+		if inst, ok := m.running[wf.ID]; ok && inst.stop {
+			m.mu.Unlock()
+			return
+		}
 		wf.AnalyzeMessage = phase
+		snap := cloneWorkflow(wf)
 		m.mu.Unlock()
-		_ = m.repo.Save(wf)
+		_ = m.repo.Save(snap)
 	}
 
 	planRes, err := m.analyzer.AnalyzePlan(analyzeCtx, wf.Requirement, wf.GoalMode, onProgress)
@@ -1300,17 +1305,24 @@ func (m *Manager) workflowStopRequested(wfID string) bool {
 // goroutine from later marking the workflow failed.
 func (m *Manager) finishAnalysisTerminated(ctx context.Context, wf *Workflow, cause error) {
 	m.logger.Infow("analysis terminated", "workflow_id", wf.ID, "error", cause)
+	alreadyRequested := m.workflowStopRequested(wf.ID)
 	if wf.Status != WorkflowTerminated {
 		wf.Status = WorkflowTerminated
-		wf.Error = "分析阶段被终止（需求分析未完成）"
+		if wf.Error == "" {
+			wf.Error = "分析阶段被终止（需求分析未完成）"
+		}
 		now := time.Now()
 		wf.FinishedAt = &now
 		_ = m.repo.Save(wf)
-		m.metrics.Terminated.Add(1)
+		if !alreadyRequested {
+			m.metrics.Terminated.Add(1)
+		}
 	}
-	m.emitWorkflowEvent(ctx, wf.ID, outbound.EventWorkflowTerminated, map[string]any{
-		"error": wf.Error,
-	})
+	if !alreadyRequested {
+		m.emitWorkflowEvent(ctx, wf.ID, outbound.EventWorkflowTerminated, map[string]any{
+			"error": wf.Error,
+		})
+	}
 	m.cleanupRunning(wf.ID)
 }
 
@@ -1340,24 +1352,31 @@ func (m *Manager) Terminate(wfID string) error {
 
 	m.mu.Lock()
 	inst := m.running[wfID]
-	schedulerRunning := false
+	var (
+		sched  *Scheduler
+		cancel context.CancelFunc
+	)
 	if inst != nil {
 		inst.stop = true
-		if inst.scheduler != nil {
-			schedulerRunning = true
-			inst.scheduler.Terminate()
-		}
-		if inst.cancel != nil {
-			inst.cancel()
-		}
-		if inst.wf != nil {
-			wf = inst.wf
-		}
+		sched = inst.scheduler
+		cancel = inst.cancel
 	}
 	m.mu.Unlock()
 
-	// The scheduler marks the live workflow under its own lock. When it is
-	// not running yet, mark the record here so a crash cannot revive it.
+	schedulerRunning := sched != nil
+	if schedulerRunning {
+		// Take a deep-cloned snapshot under the scheduler's mutex so we never
+		// pass the live s.wf pointer into m.repo.Save (which mutates UpdatedAt
+		// and JSON-marshals concurrently with Scheduler.Run).
+		wf = sched.terminateAndSnapshot()
+	}
+	if cancel != nil {
+		cancel()
+	}
+
+	// When no scheduler owns the workflow yet (analyzing phase or orphaned DB
+	// row), mark the private copy loaded from m.repo.Get so a crash cannot
+	// revive it without touching inst.wf concurrently.
 	if !schedulerRunning {
 		markWorkflowTerminated(wf)
 	}

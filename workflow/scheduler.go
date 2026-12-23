@@ -1034,6 +1034,20 @@ func (s *Scheduler) Terminate() {
 	s.markTerminatedLocked()
 }
 
+// terminateAndSnapshot stops the scheduler, marks the workflow terminated under
+// s.mu, and returns a deep-cloned snapshot safe for callers to persist or read
+// without racing against Scheduler.Run.
+func (s *Scheduler) terminateAndSnapshot() *Workflow {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.terminated {
+		s.terminated = true
+		close(s.terminate)
+	}
+	s.markTerminatedLocked()
+	return cloneWorkflow(s.wf)
+}
+
 // markTerminatedLocked records the terminal status and skips unfinished nodes.
 // Caller holds s.mu.
 func (s *Scheduler) markTerminatedLocked() {
