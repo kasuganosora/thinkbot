@@ -334,10 +334,26 @@ type dagNodeSpec struct {
 
 // dagSpec 是分析器输出的 DAG 规范（从 LLM JSON 解析）。
 type dagSpec struct {
-	Nodes []dagNodeSpec `json:"nodes"`
+	Nodes   []dagNodeSpec `json:"nodes"`
+	Partial bool          `json:"-"` // 标记节点由 recoverTruncatedDAGNodes 从闭合 <result> 内的残缺 JSON 部分挽救而来
 }
 
-// Analyze 分析需求并生成 DAG 节点列表。
+// AnalyzeResult 保存需求分析的产物与完整性元数据。
+type AnalyzeResult struct {
+	Nodes   []*DAGNode
+	Partial bool // 为 true 表示末次尝试接受了闭合 <result> 内部分挽救的残缺计划
+}
+
+// Analyze 分析需求并生成 DAG 节点列表（向后兼容包装，内部委托给 AnalyzePlan）。
+func (a *Analyzer) Analyze(ctx context.Context, requirement string, goalMode bool, onProgress ...func(attempt int, phase string)) ([]*DAGNode, error) {
+	res, err := a.AnalyzePlan(ctx, requirement, goalMode, onProgress...)
+	if err != nil {
+		return nil, err
+	}
+	return res.Nodes, nil
+}
+
+// AnalyzePlan 分析需求并生成 DAG 节点列表及完整性元数据。
 //
 // goalMode 为 true 时进入「目标模式」：分析完成后会自动把最终（无下游）节点的
 // review 打开并将其 feedback 回退边接线到直接上游工作节点，从而实现
@@ -348,7 +364,7 @@ type dagSpec struct {
 // body 为空），导致解析直接失败、整个工作流在分析（准备）阶段就 failed 且无法恢复。
 // 改为仅靠 system prompt 约束输出 JSON，并依赖 parseDAGSpec/ExtractJSON 的 markdown
 // 容错提取。同时加入重试，偶发的空响应或截断可被自动恢复。
-func (a *Analyzer) Analyze(ctx context.Context, requirement string, goalMode bool, onProgress ...func(attempt int, phase string)) ([]*DAGNode, error) {
+func (a *Analyzer) AnalyzePlan(ctx context.Context, requirement string, goalMode bool, onProgress ...func(attempt int, phase string)) (*AnalyzeResult, error) {
 	ctx, span := a.tracer.Start(ctx, "workflow.analyzer.analyze")
 	defer span.End()
 
@@ -443,14 +459,15 @@ func (a *Analyzer) Analyze(ctx context.Context, requirement string, goalMode boo
 		if err != nil {
 			var budget *subagent.ToolBudgetError
 			if errors.As(err, &budget) {
-				// The last step may already contain the DAG. Keep it when it parses.
-				if _, perr := parseDAGSpec(budget.Text); perr == nil {
+				// The last step may already contain the DAG. Keep it when it parses completely
+				// (or on the final attempt if partially salvaged).
+				if spec, perr := parseDAGSpec(budget.Text); perr == nil && (!spec.Partial || attempt == maxAttempts) {
 					raw = budget.Text
 					err = nil
 				} else {
 					lastErr = errs.Wrap(fmt.Errorf("%w: %s", errAnalyzerToolBudget, budget.Error()), "analyzer exploration budget exhausted")
 					appendAnalyzerReason(&analyzerRedoReasons,
-						"Your previous attempt used up the exploration tool budget before emitting a parseable DAG. Inspect less and output the DAG JSON earlier.")
+						"Your previous attempt used up the exploration tool budget before emitting a complete, parseable DAG. Inspect less and output the full DAG JSON earlier.")
 					logger.Warnw("analyzer exploration budget exhausted, will retry",
 						"attempt", attempt, "max_attempts", maxAttempts, "reason", budget.Reason)
 					continue
@@ -515,6 +532,18 @@ func (a *Analyzer) Analyze(ctx context.Context, requirement string, goalMode boo
 					"attempt", attempt, "max_attempts", maxAttempts,
 					"raw_len", len(raw), "error", perr)
 			}
+			continue
+		}
+
+		// 闭合 <result> 内 JSON 损坏导致 recoverTruncatedDAGNodes 部分挽救：
+		// 非末次尝试绝不默默接受漏节点的残缺计划，附精简提示重试；仅在末次尝试且 DAG 校验
+		// 通过时接受并标记 Partial=true。
+		if spec.Partial && attempt < maxAttempts {
+			lastErr = errs.Wrap(errAnalyzerParse, "analyzer output inside <result> was partially truncated")
+			appendAnalyzerReason(&analyzerRedoReasons,
+				"Your previous <result> JSON was incomplete or corrupted so only a partial subset of nodes could be parsed. Reduce the number of nodes and keep each node's task/systemPrompt concise so the complete, valid JSON finishes cleanly inside <result>...</result>.")
+			logger.Warnw("analyzer output inside <result> was partially recovered, will retry",
+				"attempt", attempt, "max_attempts", maxAttempts, "recovered_nodes", len(spec.Nodes))
 			continue
 		}
 
@@ -584,13 +613,20 @@ func (a *Analyzer) Analyze(ctx context.Context, requirement string, goalMode boo
 			continue
 		}
 
-		span.SetAttributes(attribute.Int("analyzer.node_count", len(nodes)))
-		logger.Infow("requirement analyzed", "nodes", len(nodes), "attempt", attempt)
+		if spec.Partial {
+			logger.Warnw("accepting partially recovered DAG on final attempt",
+				"nodes", len(nodes), "attempt", attempt)
+		}
+		span.SetAttributes(
+			attribute.Int("analyzer.node_count", len(nodes)),
+			attribute.Bool("analyzer.plan_partial", spec.Partial),
+		)
+		logger.Infow("requirement analyzed", "nodes", len(nodes), "attempt", attempt, "partial", spec.Partial)
 		for _, n := range nodes {
 			logger.Debugw("node", "id", n.ID, "name", n.Name,
 				"deps", n.Dependencies, "review", n.Review)
 		}
-		return nodes, nil
+		return &AnalyzeResult{Nodes: nodes, Partial: spec.Partial}, nil
 	}
 
 	span.RecordError(lastErr)
@@ -856,6 +892,7 @@ func parseDAGSpec(raw string) (*dagSpec, error) {
 
 	// 清理 markdown 代码块包裹
 	if strings.HasPrefix(raw, "```") {
+		orig := raw
 		lines := strings.Split(raw, "\n")
 		var sb strings.Builder
 		inBlock := false
@@ -872,7 +909,7 @@ func parseDAGSpec(raw string) (*dagSpec, error) {
 		raw = sb.String()
 		if raw == "" {
 			// 没有代码块结束符，直接去除开头的 ```json
-			raw = strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(raw, "```json"), "```"))
+			raw = strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(orig, "```json"), "```"))
 		}
 	}
 
@@ -884,11 +921,11 @@ func parseDAGSpec(raw string) (*dagSpec, error) {
 		return &spec, nil
 	}
 
-	// ---- 截断恢复：LLM 输出因 max_tokens 限制被截断时，JSON 数组可能不完整。
-	// 策略：扫描原始输出，提取 nodes 数组中每个完整的 { } 对象（括号配平），
-	// 丢弃末尾截断的不完整对象，用完整对象重新组装成合法 JSON 再解析。
-	// 这能把「全量解析失败」降级为「少取最后一个节点」，显著提高成功率。
+	// ---- 截断恢复：闭合 <result>...</result> 内 JSON 缺损或被截断时，扫描提取完整对象。
+	// 标记 Partial=true，使 AnalyzePlan 在非末次尝试时主动重试，仅在末次尝试且 DAG 校验通过后
+	// 才接受并对外显式标注 PlanPartial。
 	if recovered, ok := recoverTruncatedDAGNodes(raw); ok && len(recovered.Nodes) > 0 {
+		recovered.Partial = true
 		return recovered, nil
 	}
 

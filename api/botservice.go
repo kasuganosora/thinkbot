@@ -5330,6 +5330,10 @@ func workflowContinuationText(wf *workflow.Workflow) string {
 		)
 	}
 
+	if wf.PlanPartial {
+		text += " Warning: the workflow DAG was partially salvaged from truncated analyzer output on the final attempt; some originally planned steps may be missing—verify completeness and mention this caveat to the user."
+	}
+
 	return text
 }
 

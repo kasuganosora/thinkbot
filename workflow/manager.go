@@ -436,7 +436,7 @@ func (m *Manager) analyzeAndRun(ctx context.Context, wf *Workflow, maxParallel i
 		_ = m.repo.Save(wf)
 	}
 
-	nodes, err := m.analyzer.Analyze(analyzeCtx, wf.Requirement, wf.GoalMode, onProgress)
+	planRes, err := m.analyzer.AnalyzePlan(analyzeCtx, wf.Requirement, wf.GoalMode, onProgress)
 
 	// 无论分析成功与否，都必须清掉分析阶段的进度文案：它只在分析阶段有意义。
 	// 残留会让前端把已结束的工作流一直渲染成「正在调用模型分析需求（第 N/5 次尝试）」，
@@ -472,11 +472,13 @@ func (m *Manager) analyzeAndRun(ctx context.Context, wf *Workflow, maxParallel i
 		return
 	}
 
+	nodes := planRes.Nodes
 	// 更新工作流节点 + 初始化状态 + 编译验证 + 重建索引
 	for _, n := range nodes {
 		n.Status = NodePending
 	}
 	wf.Nodes = nodes
+	wf.PlanPartial = planRes.Partial
 	wf.RebuildIndex()
 
 	// 编译工作流图：校验 DAG + 计算拓扑排序 + 构建邻接索引
@@ -498,10 +500,14 @@ func (m *Manager) analyzeAndRun(ctx context.Context, wf *Workflow, maxParallel i
 	}
 
 	// 发布分析完成事件
-	m.emitWorkflowEvent(ctx, wf.ID, outbound.EventWorkflowAnalyzed, map[string]any{
+	analyzedPayload := map[string]any{
 		"node_count": len(nodes),
 		"nodes":      nodeSummaries(nodes),
-	})
+	}
+	if wf.PlanPartial {
+		analyzedPayload["plan_partial"] = true
+	}
+	m.emitWorkflowEvent(ctx, wf.ID, outbound.EventWorkflowAnalyzed, analyzedPayload)
 
 	// Phase 2: 调度执行
 	m.runScheduler(ctx, wf, maxParallel)
@@ -1139,6 +1145,9 @@ type StatusResult struct {
 	// WriteConflicts 检测到的并发写冲突。
 	// 面板走轮询 REST 拿到的是本结构，冲突必须在这里才能被用户看到。
 	WriteConflicts []WriteConflict `json:"writeConflicts,omitempty"`
+
+	// PlanPartial 为 true 表示规划阶段仅从闭合 <result> 的残缺 JSON 中部分挽救出节点。
+	PlanPartial bool `json:"planPartial,omitempty"`
 }
 
 // ProgressInfo 是工作流进度信息。
@@ -1223,6 +1232,7 @@ func (m *Manager) GetStatus(wfID string) (*StatusResult, error) {
 		// 并发写冲突：默认并行 3 节点共享同一工作区且无文件锁，
 		// 冲突必须能在详情接口看到，否则用户面对「结果莫名不对」毫无头绪。
 		WriteConflicts: wf.WriteConflicts,
+		PlanPartial:    wf.PlanPartial,
 	}, nil
 }
 

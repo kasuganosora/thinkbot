@@ -281,6 +281,9 @@ Wrap the final JSON strictly between <result> and </result> in this format:
 	if perr != nil {
 		return nil, errs.Wrap(perr, "healing refine parse failed")
 	}
+	if spec.Partial {
+		return nil, errs.New("healing refine output was partially truncated; refusing incomplete subgraph")
+	}
 	if len(spec.Nodes) == 0 {
 		return nil, errs.New("healing refine produced 0 nodes")
 	}
