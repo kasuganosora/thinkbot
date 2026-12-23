@@ -127,3 +127,99 @@ func TestIsSensitiveConfigKey(t *testing.T) {
 		}
 	}
 }
+
+func TestBotStore_PermissionsAndTighten(t *testing.T) {
+	dir := t.TempDir()
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(dir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(cwd) })
+
+	// 1. Fresh SaveBotServers creates 0700 directories and 0600 file.
+	if err := SaveBotServers("bot-new", []BotServerEntry{{Name: "srv", Type: "stdio", Command: "echo"}}); err != nil {
+		t.Fatalf("SaveBotServers: %v", err)
+	}
+	for _, d := range []string{"data/mcp", "data/mcp/bot-new"} {
+		info, err := os.Stat(d)
+		if err != nil {
+			t.Fatalf("stat %s: %v", d, err)
+		}
+		if got := info.Mode().Perm(); got != 0o700 {
+			t.Errorf("dir %s mode = %04o, want 0700", d, got)
+		}
+	}
+	if info, err := os.Stat(BotStoreFile("bot-new")); err != nil {
+		t.Fatalf("stat servers.json: %v", err)
+	} else if got := info.Mode().Perm(); got != 0o600 {
+		t.Errorf("file mode = %04o, want 0600", got)
+	}
+
+	// 2. Pre-existing wide-permission directories and files are tightened by SaveBotServers.
+	legacyDir := "data/mcp/bot-overwrite"
+	legacyFile := legacyDir + "/servers.json"
+	if err := os.MkdirAll(legacyDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chmod("data/mcp", 0o755)
+	_ = os.Chmod(legacyDir, 0o755)
+	if err := os.WriteFile(legacyFile, []byte("[]"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chmod(legacyFile, 0o644)
+
+	if err := SaveBotServers("bot-overwrite", []BotServerEntry{{Name: "srv2", Type: "http", URL: "https://example.com"}}); err != nil {
+		t.Fatalf("SaveBotServers overwrite: %v", err)
+	}
+	if info, err := os.Stat(legacyDir); err != nil || info.Mode().Perm() != 0o700 {
+		t.Errorf("overwritten dir mode = %04o (err=%v), want 0700", info.Mode().Perm(), err)
+	}
+	if info, err := os.Stat(legacyFile); err != nil || info.Mode().Perm() != 0o600 {
+		t.Errorf("overwritten file mode = %04o (err=%v), want 0600", info.Mode().Perm(), err)
+	}
+
+	// 3. Startup TightenBotStorePermissions tightens legacy bots and skips symlinks.
+	existingDir := "data/mcp/bot-legacy"
+	existingFile := existingDir + "/servers.json"
+	if err := os.MkdirAll(existingDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chmod("data/mcp", 0o755)
+	_ = os.Chmod(existingDir, 0o755)
+	if err := os.WriteFile(existingFile, []byte("[]"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chmod(existingFile, 0o644)
+
+	// External symlink target must NOT have its permissions modified.
+	extFile := dir + "/external.json"
+	if err := os.WriteFile(extFile, []byte("[]"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chmod(extFile, 0o644)
+	linkBotDir := "data/mcp/bot-link"
+	if err := os.MkdirAll(linkBotDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(extFile, linkBotDir+"/servers.json"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := TightenBotStorePermissions(); err != nil {
+		t.Fatalf("TightenBotStorePermissions: %v", err)
+	}
+	for _, d := range []string{"data/mcp", existingDir, linkBotDir} {
+		if info, err := os.Stat(d); err != nil || info.Mode().Perm() != 0o700 {
+			t.Errorf("tightened dir %s mode = %04o (err=%v), want 0700", d, info.Mode().Perm(), err)
+		}
+	}
+	if info, err := os.Stat(existingFile); err != nil || info.Mode().Perm() != 0o600 {
+		t.Errorf("tightened file mode = %04o (err=%v), want 0600", info.Mode().Perm(), err)
+	}
+	if info, err := os.Stat(extFile); err != nil || info.Mode().Perm() != 0o644 {
+		t.Errorf("symlink target mode changed to %04o (err=%v), want 0644 untouched", info.Mode().Perm(), err)
+	}
+}
