@@ -539,9 +539,13 @@ func (m *Manager) runScheduler(ctx context.Context, wf *Workflow, maxParallel in
 	// 发布终态事件
 	switch finalStatus {
 	case WorkflowCompleted:
-		m.emitWorkflowEvent(ctx, wf.ID, outbound.EventWorkflowCompleted, map[string]any{
+		completedPayload := map[string]any{
 			"node_count": len(wf.Nodes),
-		})
+		}
+		if len(wf.Caveats) > 0 {
+			completedPayload["caveats"] = append([]string(nil), wf.Caveats...)
+		}
+		m.emitWorkflowEvent(ctx, wf.ID, outbound.EventWorkflowCompleted, completedPayload)
 	case WorkflowFailed:
 		m.emitWorkflowEvent(ctx, wf.ID, outbound.EventWorkflowFailed, map[string]any{
 			"error": wf.Error,
@@ -1148,6 +1152,9 @@ type StatusResult struct {
 
 	// PlanPartial 为 true 表示规划阶段仅从闭合 <result> 的残缺 JSON 中部分挽救出节点。
 	PlanPartial bool `json:"planPartial,omitempty"`
+
+	// Caveats 终态保留意见清单（残缺规划、降级完成节点、中断恢复、并发写冲突）。
+	Caveats []string `json:"caveats,omitempty"`
 }
 
 // ProgressInfo 是工作流进度信息。
@@ -1233,6 +1240,7 @@ func (m *Manager) GetStatus(wfID string) (*StatusResult, error) {
 		// 冲突必须能在详情接口看到，否则用户面对「结果莫名不对」毫无头绪。
 		WriteConflicts: wf.WriteConflicts,
 		PlanPartial:    wf.PlanPartial,
+		Caveats:        append([]string(nil), wf.Caveats...),
 	}, nil
 }
 
@@ -1566,6 +1574,7 @@ func (m *Manager) restartFromNode(wf *Workflow, nodeID string) (*ControlResult, 
 	wf.Status = WorkflowRunning
 	wf.Error = ""
 	wf.FinishedAt = nil
+	wf.Caveats = nil
 	if err := m.repo.Save(wf); err != nil {
 		return nil, errs.Wrapf(err, "failed to persist workflow before retry")
 	}

@@ -238,7 +238,8 @@ done:
 	// 由 Manager 的配额看门狗到点自动续跑；已完成节点的产物完整保留。
 	// 熔断次数耗尽（QuotaBreaks > 上限）→ 按失败收尾。
 	var finalStatus WorkflowStatus
-	if s.quotaBroken() {
+	quotaBroken := s.quotaBroken()
+	if quotaBroken {
 		if s.applyQuotaBreak() {
 			finalStatus = WorkflowInterrupted
 		} else {
@@ -248,6 +249,9 @@ done:
 		finalStatus = s.computeFinalStatus()
 	}
 	s.mu.Lock()
+	if quotaBroken && finalStatus != WorkflowInterrupted {
+		s.wf.Caveats = computeWorkflowCaveats(s.wf)
+	}
 	finishedAt := time.Now()
 	s.wf.FinishedAt = &finishedAt
 	s.wf.Status = finalStatus
@@ -1215,6 +1219,8 @@ func configReviewTimeoutMS() int {
 func (s *Scheduler) computeFinalStatus() WorkflowStatus {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
+	s.wf.Caveats = computeWorkflowCaveats(s.wf)
 
 	// 直接读取 s.terminated 字段，不能调用 s.isTerminated()（会再次 Lock 导致死锁）
 	if s.terminated {

@@ -233,6 +233,10 @@ type Workflow struct {
 	// 中部分挽救而来，可能缺失部分规划节点。透出给 StatusResult、Caveats 与续跑消息。
 	PlanPartial bool `json:"planPartial,omitempty"`
 
+	// Caveats 终态保留意见清单，由 Scheduler.computeFinalStatus 统一计算并覆盖写入，
+	// 汇总残缺规划、降级完成节点（partial/noop）、中断恢复节点与并发写冲突。
+	Caveats []string `json:"caveats,omitempty"`
+
 	// Origin 提交工作流的那一轮对话的身份（平台 / 会话 / 用户）。续跑等由工作流触发的注入回合
 	// 按它做工具权限评估，拿到与原回合相同（且不超过）的工具，而不是以 "system" 身份只拿到
 	// 基础工具。为空（历史数据 / 非对话提交）时续跑回合保持旧行为。

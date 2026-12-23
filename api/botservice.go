@@ -5330,7 +5330,10 @@ func workflowContinuationText(wf *workflow.Workflow) string {
 		)
 	}
 
-	if wf.PlanPartial {
+	if len(wf.Caveats) > 0 {
+		text += " Caveats (must be reported honestly to the user, do not omit them): " +
+			strings.Join(wf.Caveats, "; ") + "."
+	} else if wf.PlanPartial {
 		text += " Warning: the workflow DAG was partially salvaged from truncated analyzer output on the final attempt; some originally planned steps may be missing—verify completeness and mention this caveat to the user."
 	}
 
