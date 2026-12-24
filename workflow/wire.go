@@ -153,6 +153,9 @@ type EngineConfig struct {
 	// DisableWriteSerialization disables workspace write-lock serialization when true.
 	// Zero value (false) keeps write serialization enabled by default.
 	DisableWriteSerialization bool
+	// MaxTotalNodeAttempts caps cumulative execution attempts for a single node across
+	// resumes/recoveries. 0 uses the built-in default (12).
+	MaxTotalNodeAttempts int
 }
 
 // Setup 创建并装配工作流引擎的所有组件。

@@ -48,6 +48,9 @@ func computeWorkflowCaveats(wf *Workflow) []string {
 		if n.InterruptedRuns > 0 {
 			caveats = append(caveats, fmt.Sprintf("interrupted_node(%s): interrupted %d time(s) during execution before resuming", label, n.InterruptedRuns))
 		}
+		if n.Status == NodeCompleted && n.TotalAttempts > 3 {
+			caveats = append(caveats, fmt.Sprintf("high_attempt_node(%s): completed after %d cumulative execution attempts", label, n.TotalAttempts))
+		}
 	}
 
 	if len(wf.WriteConflicts) > 0 {

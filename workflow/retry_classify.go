@@ -104,6 +104,10 @@ func isNonRetryable(err error) bool {
 	if errors.Is(err, errMissingData) {
 		return true
 	}
+	// 审查原地打转或跨 Resume 累计尝试耗尽：均属确定性止损，不得自动重试。
+	if errors.Is(err, errReviewLoopStalled) || errors.Is(err, errNodeAttemptBudgetExhausted) {
+		return true
+	}
 	msg := strings.ToLower(err.Error())
 	for _, p := range nonRetryablePatterns {
 		if strings.Contains(msg, p) {
@@ -112,6 +116,13 @@ func isNonRetryable(err error) bool {
 	}
 	return false
 }
+
+var (
+	// errReviewLoopStalled 表示审查自循环连续给出实质相同的阻塞意见，判定原地打转提前止损。
+	errReviewLoopStalled = errors.New("review loop stalled with repeated identical feedback")
+	// errNodeAttemptBudgetExhausted 表示节点跨多次 Resume 的累计执行尝试次数已触达硬上限。
+	errNodeAttemptBudgetExhausted = errors.New("node cumulative attempt budget exhausted")
+)
 
 func isAuthoritativeNonRetryableLLMError(err error) bool {
 	le, ok := llm.AsLLMError(err)

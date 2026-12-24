@@ -76,6 +76,7 @@ func (m *Manager) Resume(wfID string) error {
 	}
 
 	reset := resetUnfinishedNodes(wf)
+	wf.ResumeCount++
 	wf.Status = WorkflowRunning
 	wf.Error = ""
 	wf.FinishedAt = nil

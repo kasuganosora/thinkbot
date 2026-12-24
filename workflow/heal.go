@@ -2,6 +2,7 @@ package workflow
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -288,6 +289,13 @@ Wrap the final JSON strictly between <result> and </result> in this format:
 		return nil, errs.New("healing refine produced 0 nodes")
 	}
 
+	parentProfile := failedNode.ToolProfile
+	if parentProfile == "" && strings.TrimSpace(a.ec.DefaultToolProfile) != "" {
+		if parsedDefault, derr := ParseToolProfile(a.ec.DefaultToolProfile); derr == nil {
+			parentProfile = parsedDefault
+		}
+	}
+
 	nodes := make([]*DAGNode, 0, len(spec.Nodes))
 	for _, sn := range spec.Nodes {
 		maxRetries := sn.MaxRetries
@@ -302,6 +310,23 @@ Wrap the final JSON strictly between <result> and </result> in this format:
 		} else if maxIter > maxNodeIterations {
 			maxIter = maxNodeIterations
 		}
+
+		var childProfile ToolProfile
+		if strings.TrimSpace(sn.ToolProfile) != "" {
+			parsed, perr := ParseToolProfile(sn.ToolProfile)
+			if perr != nil {
+				return nil, errs.Wrapf(perr, "healing refine node %q has invalid toolProfile", sn.ID)
+			}
+			childProfile = clampToolProfile(parsed, parentProfile)
+		} else {
+			childProfile = parentProfile
+		}
+
+		writeScope := append([]string(nil), sn.WriteScope...)
+		if len(writeScope) == 0 && len(failedNode.WriteScope) > 0 {
+			writeScope = append([]string(nil), failedNode.WriteScope...)
+		}
+
 		nodes = append(nodes, &DAGNode{
 			ID:            sn.ID,
 			Name:          sn.Name,
@@ -313,9 +338,45 @@ Wrap the final JSON strictly between <result> and </result> in this format:
 			MaxRetries:    maxRetries,
 			MaxIterations: maxIter,
 			Feedback:      sn.Feedback,
+			ToolProfile:   childProfile,
+			WriteScope:    writeScope,
 		})
 	}
+
+	// 防无效替换：若只产出 1 个子节点且任务实质与原失败节点雷同且档位未收窄，
+	// 拒绝替换，避免花一轮自愈重跑完全相同的失败任务。
+	if len(nodes) == 1 && isUnchangedSingleRefinement(failedNode, nodes[0], parentProfile) {
+		return nil, errs.New("healing refine returned an unchanged single node; refusing no-op replacement")
+	}
 	return nodes, nil
+}
+
+// isUnchangedSingleRefinement 判断单节点细化是否只是把原失败任务原样重发。
+func isUnchangedSingleRefinement(failedNode, replacement *DAGNode, parentProfile ToolProfile) bool {
+	if failedNode == nil || replacement == nil {
+		return false
+	}
+	oldProf := parentProfile
+	if oldProf == "" {
+		oldProf = ProfileFull
+	}
+	newProf := replacement.ToolProfile
+	if newProf == "" {
+		newProf = ProfileFull
+	}
+	if newProf != oldProf {
+		return false
+	}
+	normOld := normalizeTaskForSimilarity(failedNode.Task)
+	normNew := normalizeTaskForSimilarity(replacement.Task)
+	if normOld == "" || normNew == "" {
+		return normOld == normNew
+	}
+	return normOld == normNew || bigramOverlap(normOld, normNew) >= 0.90
+}
+
+func normalizeTaskForSimilarity(s string) string {
+	return strings.Join(strings.Fields(strings.ToLower(strings.TrimSpace(s))), " ")
 }
 
 // parseDiagnosis extracts a diagnosis with the same <result> / bare-JSON
@@ -378,6 +439,9 @@ func (s *Scheduler) trySelfHeal(ctx context.Context, node *DAGNode, lastErr erro
 		return false
 	}
 	if isAuthoritativeNonRetryableLLMError(lastErr) {
+		return false
+	}
+	if errors.Is(lastErr, errNodeAttemptBudgetExhausted) || errors.Is(lastErr, errReviewLoopStalled) {
 		return false
 	}
 	// 仅「硬上限强杀」这类确定性失败才值得诊断根因（普通错误重试已耗尽，诊断无意义）。

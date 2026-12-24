@@ -163,3 +163,38 @@ func profileNames() []string {
 	sort.Strings(names)
 	return names
 }
+
+// profileRank 返回工具档位的权限等级偏序（数值越大权限越宽）。
+// 空值等价于 ProfileFull（保持存量工作流默认语义）。
+func profileRank(p ToolProfile) int {
+	switch p {
+	case ProfileReadOnly:
+		return 1
+	case ProfileAnalysis:
+		return 2
+	case ProfileEdit:
+		return 3
+	case ProfileFull, "":
+		return 4
+	default:
+		return 4
+	}
+}
+
+// clampToolProfile 将请求的档位封顶在 maxAllowed 之内，杜绝自愈拆分或子任务越级提权。
+//   - requested 为空时继承 maxAllowed；
+//   - requested 比 maxAllowed 更窄时保留 requested；
+//   - requested 比 maxAllowed 更宽时降级为 maxAllowed。
+func clampToolProfile(requested, maxAllowed ToolProfile) ToolProfile {
+	if requested == "" {
+		return maxAllowed
+	}
+	if maxAllowed == "" || maxAllowed == ProfileFull {
+		return requested
+	}
+	if profileRank(requested) > profileRank(maxAllowed) {
+		return maxAllowed
+	}
+	return requested
+}
+

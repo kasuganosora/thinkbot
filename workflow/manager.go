@@ -1541,6 +1541,7 @@ func resetForRetry(wf *Workflow, nodeID string) int {
 			n.Error = ""
 			n.RetryCount = 0
 			n.IterationCount = 0
+			n.TotalAttempts = 0
 			n.StartedAt = nil
 			n.CompletedAt = nil
 		case n.Status == NodeSkipped:

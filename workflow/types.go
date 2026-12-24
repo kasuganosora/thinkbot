@@ -139,6 +139,10 @@ type DAGNode struct {
 	// PriorWrites 节点被打断前已记录的工作区写操作快照（路径 → 操作类型列表），
 	// 用于恢复后的对账提示，独立于本轮继续累积的 WrittenOps。
 	PriorWrites map[string][]string `json:"priorWrites,omitempty"`
+
+	// TotalAttempts 跨崩溃恢复与整图 Resume 的累计执行尝试次数。
+	// 仅在用户显式发起单节点 ActionRetry 时清零，防止反复 Resume 陷入无限重跑死循环。
+	TotalAttempts int `json:"totalAttempts,omitempty"`
 }
 
 // ReviewRecord 记录一次 Review 的结果。
@@ -241,6 +245,9 @@ type Workflow struct {
 	// Caveats 终态保留意见清单，由 Scheduler.computeFinalStatus 统一计算并覆盖写入，
 	// 汇总残缺规划、降级完成节点（partial/noop）、中断恢复节点与并发写冲突。
 	Caveats []string `json:"caveats,omitempty"`
+
+	// ResumeCount 记录该工作流被显式 Resume 的累计次数（用于观测与排障）。
+	ResumeCount int `json:"resumeCount,omitempty"`
 
 	// Origin 提交工作流的那一轮对话的身份（平台 / 会话 / 用户）。续跑等由工作流触发的注入回合
 	// 按它做工具权限评估，拿到与原回合相同（且不超过）的工具，而不是以 "system" 身份只拿到
@@ -402,6 +409,8 @@ type NodeFlat struct {
 	InterruptedRuns int `json:"interruptedRuns,omitempty"`
 	// InterruptedAt 最近一次中断时刻。
 	InterruptedAt *time.Time `json:"interruptedAt,omitempty"`
+	// TotalAttempts 跨恢复的累计执行尝试次数。
+	TotalAttempts int `json:"totalAttempts,omitempty"`
 }
 
 // ToFlat 将 DAGNode 转为精简的 NodeFlat 视图。
@@ -425,5 +434,6 @@ func (n *DAGNode) ToFlat() NodeFlat {
 		WriteScope:      append([]string(nil), n.WriteScope...),
 		InterruptedRuns: n.InterruptedRuns,
 		InterruptedAt:   n.InterruptedAt,
+		TotalAttempts:   n.TotalAttempts,
 	}
 }

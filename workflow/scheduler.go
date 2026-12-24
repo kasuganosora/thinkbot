@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
@@ -46,6 +48,19 @@ type NodeExecutor interface {
 // 回退为 pending，由主调度循环重新执行。runNode 捕获该错误后不标记失败、不级联跳过，
 // 直接返回，让闭环继续。
 var errGoalFeedback = errors.New("goal-mode feedback loop")
+
+const (
+	// defaultMaxTotalNodeAttempts 单个节点跨多次 Resume / Recover 允许的累计执行尝试硬上限。
+	// 仅在用户显式发起单节点 ActionRetry 时归零重授额度。
+	defaultMaxTotalNodeAttempts = 12
+
+	// reviewStallMinRunes 启用模糊 bigram 雷同检测的最短反馈 rune 数；
+	// 短字符串仅在精确相等时判雷同，避免诸如 "iteration 1 fail" vs "iteration 2 fail" 误判。
+	reviewStallMinRunes = 24
+
+	// reviewStallNudge 审查自循环首次检测到相邻意见实质雷同时，注入下轮修订任务的英文破局提示。
+	reviewStallNudge = "[Stall Warning] The reviewer reported essentially the same blocking issue as the previous iteration. Stop repeating your previous edit approach: first inspect the actual files or run verification commands to verify the root cause, then apply a targeted fix."
+)
 
 // Scheduler 执行单个工作流的 DAG 调度。
 type Scheduler struct {
@@ -452,10 +467,19 @@ func (s *Scheduler) runNode(ctx context.Context, node *DAGNode) {
 		if s.isTerminated() {
 			return errs.New("workflow terminated")
 		}
-		// 在锁内读取上游结果、原始任务、中断标记与历史写入，构造私有执行副本，
+		// 在锁内校验跨 Resume 累计尝试硬上限并读取上游结果、原始任务、中断标记与历史写入，
 		// 避免无锁原地修改 node.Task 与并发 persist()/cloneWorkflow 发生 data race，
 		// 也避免把大段上下文或对账提示误持久化回 node.Task。
+		attemptLimit := s.maxTotalNodeAttempts()
 		s.mu.Lock()
+		if attemptLimit > 0 && node.TotalAttempts >= attemptLimit {
+			attempts := node.TotalAttempts
+			s.mu.Unlock()
+			return errs.Wrapf(errNodeAttemptBudgetExhausted,
+				"node %q reached cumulative attempt limit (%d/%d); retry this node explicitly to reset budget",
+				node.ID, attempts, attemptLimit)
+		}
+		node.TotalAttempts++
 		taskContext := BuildUpstreamContext(s.wf, node)
 		originalTask := node.Task
 		interruptedRuns := node.InterruptedRuns
@@ -823,6 +847,8 @@ func (s *Scheduler) reviewLoop(ctx context.Context, node *DAGNode, initialResult
 	defer span.End()
 
 	result := initialResult
+	var prevCleanFeedback string
+	consecutiveSimilar := 0
 
 	for iter := 0; iter < maxIter; iter++ {
 		if s.isTerminated() {
@@ -948,6 +974,48 @@ func (s *Scheduler) reviewLoop(ctx context.Context, node *DAGNode, initialResult
 				"emptied_after_sanitize", fbClean.Emptied)
 		}
 
+		// 原地打转护栏：检查相邻两轮未通过的清洗后意见是否实质雷同。
+		//   - 第 1 次连续雷同：向下轮 ExecuteWithFeedback 注入英文破局提示；
+		//   - 第 2 次连续雷同（即连续 3 轮卡在同一阻塞问题）：判定原地打转提前止损。
+		if isSimilarReviewFeedback(prevCleanFeedback, fbClean.Cleaned) {
+			consecutiveSimilar++
+		} else {
+			consecutiveSimilar = 0
+		}
+		prevCleanFeedback = fbClean.Cleaned
+
+		if consecutiveSimilar >= 2 {
+			s.mu.Lock()
+			if s.terminated {
+				s.mu.Unlock()
+				return result, errs.New("terminated during review")
+			}
+			node.IterationCount = iter + 1
+			node.ReviewFeedback = fbClean.Cleaned
+			s.mu.Unlock()
+			s.persist()
+
+			s.logger.Warnw("review loop stalled with repeated feedback, stopping early",
+				"node_id", node.ID, "iteration", iter+1, "consecutive_similar", consecutiveSimilar)
+
+			if s.wf.GoalMode && len(node.Feedback) > 0 && s.goalCanIterate() {
+				feedback := fbClean.Cleaned
+				if feedback == "" {
+					feedback = "(review stalled with repeated feedback)"
+				}
+				if s.isTerminated() {
+					return result, errs.New("terminated during goal feedback")
+				}
+				if err := s.goalFeedbackReset(ctx, node, feedback); err != nil {
+					return result, err
+				}
+				return result, errGoalFeedback
+			}
+			return result, errs.Wrapf(errReviewLoopStalled,
+				"node %q stalled after %d review iterations with repeated feedback: %s",
+				node.ID, iter+1, strutil.Truncate(fbClean.Cleaned, 200))
+		}
+
 		s.mu.Lock()
 		if s.terminated {
 			s.mu.Unlock()
@@ -959,11 +1027,20 @@ func (s *Scheduler) reviewLoop(ctx context.Context, node *DAGNode, initialResult
 		s.mu.Unlock()
 		s.persist()
 
+		execFeedback := fbClean.Cleaned
+		if consecutiveSimilar == 1 {
+			if execFeedback != "" {
+				execFeedback = reviewStallNudge + "\n\n" + execFeedback
+			} else {
+				execFeedback = reviewStallNudge
+			}
+		}
+
 		// 带反馈重新执行（buildIterationTask 内部会再清洗一次；
 		// 清洗幂等，重复无害，且保证任何调用路径都不会漏洗）
 		execNode := s.nodeExecCopy(node, node.Task)
 		fbCtx, flushed := s.withNodeWriteFlush(s.withNodeOutputReader(ctx), node)
-		newResult, execErr := s.executor.ExecuteWithFeedback(fbCtx, execNode, result, fbClean.Cleaned)
+		newResult, execErr := s.executor.ExecuteWithFeedback(fbCtx, execNode, result, execFeedback)
 		if !flushed.Load() {
 			s.syncExecNodeWrites(node, execNode)
 		}
@@ -1147,12 +1224,13 @@ func (s *Scheduler) RequestRetry(nodeID string) error {
 		return errs.Newf("node %q is in status %s, only failed/skipped nodes can be retried", nodeID, node.Status)
 	}
 
-	// 重置节点状态
+	// 重置节点状态（显式单节点 ActionRetry 同时归零跨 Resume 累计尝试额度）
 	node.Status = NodePending
 	node.Error = ""
 	node.Result = ""
 	node.RetryCount = 0
 	node.IterationCount = 0
+	node.TotalAttempts = 0
 	node.ReviewFeedback = ""
 	node.ReviewHistory = nil
 	node.CompletedAt = nil
@@ -1164,6 +1242,31 @@ func (s *Scheduler) RequestRetry(nodeID string) error {
 
 	s.logger.Infow("node retry requested", "node_id", nodeID)
 	return nil
+}
+
+// maxTotalNodeAttempts 返回单个节点跨恢复的累计尝试硬上限（<= 0 时使用默认值 12）。
+func (s *Scheduler) maxTotalNodeAttempts() int {
+	if s.ec.MaxTotalNodeAttempts > 0 {
+		return s.ec.MaxTotalNodeAttempts
+	}
+	return defaultMaxTotalNodeAttempts
+}
+
+// isSimilarReviewFeedback 判断两轮清洗后的审查未通过意见是否实质雷同。
+// 精确相等直接判雷同；对于长度 >= reviewStallMinRunes 的意见使用中文友好的 bigramOverlap。
+func isSimilarReviewFeedback(prev, cur string) bool {
+	prev = strings.TrimSpace(prev)
+	cur = strings.TrimSpace(cur)
+	if prev == "" || cur == "" {
+		return false
+	}
+	if prev == cur {
+		return true
+	}
+	if utf8.RuneCountInString(prev) < reviewStallMinRunes || utf8.RuneCountInString(cur) < reviewStallMinRunes {
+		return false
+	}
+	return bigramOverlap(prev, cur) >= gradeLoopSimilarity
 }
 
 // unskipDependents 将因指定节点失败而被跳过的下游节点恢复为 pending。

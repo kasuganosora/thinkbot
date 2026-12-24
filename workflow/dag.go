@@ -414,8 +414,8 @@ func (wf *Workflow) ReplaceNodeWithSubgraph(oldID string, sub []*DAGNode) error 
 		// 向后兼容所需）——于是自愈一趟反而把档位从 readonly 放宽成 full，
 		// 属于安全倒退：一次失败修复让节点拿到了它原本不该有的 exec/删除能力。
 		//
-		// 子图是同一任务拆细而来，权限面理应一致，不能被自愈放大。
-		rn.ToolProfile = old.ToolProfile
+		// 子图是同一任务拆细而来，权限面最多与原节点一致，允许收窄但绝不允许被自愈放大。
+		rn.ToolProfile = clampToolProfile(sn.ToolProfile, old.ToolProfile)
 		if len(rn.WriteScope) == 0 && len(old.WriteScope) > 0 {
 			rn.WriteScope = append([]string(nil), old.WriteScope...)
 		}
