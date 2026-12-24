@@ -1031,23 +1031,28 @@ type WorkflowConfig struct {
 	//
 	// 非法值在启动时即报错，不静默降级。
 	DefaultToolProfile string `json:"defaultToolProfile"`
+
+	// DisableWriteSerialization 为 true 时关闭共享工作区写节点的按 WriteScope 自动串行化调度。
+	// 默认 false（即开启写串行化，避免并发写冲突；只读/分析节点依然并行）。
+	DisableWriteSerialization bool `json:"disableWriteSerialization"`
 }
 
 // DefaultWorkflowConfig 返回引擎默认配置值。
 func DefaultWorkflowConfig() WorkflowConfig {
 	return WorkflowConfig{
-		MaxParallel:            3,
-		MaxRetries:             2,
-		MaxIterations:          3,
-		RetryInitialMS:         500,
-		RetryMaxMS:             10000,
-		ScheduleIntervalMS:     200,
-		AnalyzerTemperature:    0.3,
-		AnalyzerStuckTimeoutMS: 180000,
-		AnalyzerMaxDurationMS:  defaultAnalyzerMaxDurationMS,
-		GoalMaxIterations:      5,
-		ReviewTimeoutMS:        defaultReviewTimeoutMS,
-		DefaultToolProfile:     "full",
+		MaxParallel:               3,
+		MaxRetries:                2,
+		MaxIterations:             3,
+		RetryInitialMS:            500,
+		RetryMaxMS:                10000,
+		ScheduleIntervalMS:        200,
+		AnalyzerTemperature:       0.3,
+		AnalyzerStuckTimeoutMS:    180000,
+		AnalyzerMaxDurationMS:     defaultAnalyzerMaxDurationMS,
+		GoalMaxIterations:         5,
+		ReviewTimeoutMS:           defaultReviewTimeoutMS,
+		DefaultToolProfile:        "full",
+		DisableWriteSerialization: false,
 	}
 }
 
@@ -1055,17 +1060,19 @@ func DefaultWorkflowConfig() WorkflowConfig {
 func (b *Builder) GetWorkflowConfig() WorkflowConfig {
 	d := DefaultWorkflowConfig()
 	return WorkflowConfig{
-		MaxParallel:            b.store.GetInt(KeyWorkflowMaxParallel, d.MaxParallel),
-		MaxRetries:             b.store.GetInt(KeyWorkflowMaxRetries, d.MaxRetries),
-		MaxIterations:          b.store.GetInt(KeyWorkflowMaxIterations, d.MaxIterations),
-		RetryInitialMS:         b.store.GetInt(KeyWorkflowRetryInitialMS, d.RetryInitialMS),
-		RetryMaxMS:             b.store.GetInt(KeyWorkflowRetryMaxMS, d.RetryMaxMS),
-		ScheduleIntervalMS:     b.store.GetInt(KeyWorkflowScheduleInterval, d.ScheduleIntervalMS),
-		AnalyzerTemperature:    b.store.GetFloat64(KeyWorkflowAnalyzerTemp, d.AnalyzerTemperature),
-		AnalyzerStuckTimeoutMS: b.store.GetInt(KeyWorkflowAnalyzerStuckTimeout, d.AnalyzerStuckTimeoutMS),
-		AnalyzerMaxDurationMS:  b.store.GetInt(KeyWorkflowAnalyzerMaxDuration, d.AnalyzerMaxDurationMS),
-		GoalMaxIterations:      b.store.GetInt(KeyWorkflowGoalMaxIterations, d.GoalMaxIterations),
-		ReviewTimeoutMS:        b.store.GetInt(KeyWorkflowReviewTimeoutMS, d.ReviewTimeoutMS),
+		MaxParallel:               b.store.GetInt(KeyWorkflowMaxParallel, d.MaxParallel),
+		MaxRetries:                b.store.GetInt(KeyWorkflowMaxRetries, d.MaxRetries),
+		MaxIterations:             b.store.GetInt(KeyWorkflowMaxIterations, d.MaxIterations),
+		RetryInitialMS:            b.store.GetInt(KeyWorkflowRetryInitialMS, d.RetryInitialMS),
+		RetryMaxMS:                b.store.GetInt(KeyWorkflowRetryMaxMS, d.RetryMaxMS),
+		ScheduleIntervalMS:        b.store.GetInt(KeyWorkflowScheduleInterval, d.ScheduleIntervalMS),
+		AnalyzerTemperature:       b.store.GetFloat64(KeyWorkflowAnalyzerTemp, d.AnalyzerTemperature),
+		AnalyzerStuckTimeoutMS:    b.store.GetInt(KeyWorkflowAnalyzerStuckTimeout, d.AnalyzerStuckTimeoutMS),
+		AnalyzerMaxDurationMS:     b.store.GetInt(KeyWorkflowAnalyzerMaxDuration, d.AnalyzerMaxDurationMS),
+		GoalMaxIterations:         b.store.GetInt(KeyWorkflowGoalMaxIterations, d.GoalMaxIterations),
+		ReviewTimeoutMS:           b.store.GetInt(KeyWorkflowReviewTimeoutMS, d.ReviewTimeoutMS),
+		DefaultToolProfile:        d.DefaultToolProfile,
+		DisableWriteSerialization: !b.store.GetBool(KeyWorkflowSerializeWrites, !d.DisableWriteSerialization),
 	}
 }
 
@@ -1083,6 +1090,7 @@ func WorkflowMetaSpecs() []MetaSpec {
 		{Key: KeyWorkflowAnalyzerMaxDuration, Category: "Workflow", Description: "需求分析阶段「整轮总时长上限」毫秒（默认 1200000=20 分钟）。分析器探查步数另有上限；该时长只是整段分析的墙钟兜底，超时按超时报错，而不是归因成模型服务不稳定。"},
 		{Key: KeyWorkflowGoalMaxIterations, Category: "Workflow", Description: "目标模式（闭环循环）的全局最大迭代轮数（默认 5）。review 节点在节点级迭代仍不通过时，回退到其 Feedback 目标节点重跑并注入审查意见，形成「工作→审查→修复→审查」循环；达到该上限仍不通过则工作流失败。"},
 		{Key: KeyWorkflowReviewTimeoutMS, Category: "Workflow", Description: "单次审查迭代的墙钟超时（毫秒，默认 1800000=30 分钟）。审查调用挂起超过该时长即失败并进入现有重试/收尾逻辑，避免节点永久停在 reviewing。"},
+		{Key: KeyWorkflowSerializeWrites, Category: "Workflow", Description: "是否对共享工作区的写节点按 WriteScope 自动串行化调度（默认 true；只读/分析节点保持并行）"},
 	}
 }
 
@@ -2121,6 +2129,7 @@ func DefaultMap() map[string]string {
 		KeyWorkflowAnalyzerMaxDuration:  fmt.Sprintf("%d", defaultAnalyzerMaxDurationMS),
 		KeyWorkflowGoalMaxIterations:    "5",
 		KeyWorkflowReviewTimeoutMS:      fmt.Sprintf("%d", defaultReviewTimeoutMS),
+		KeyWorkflowSerializeWrites:      "true",
 		// Engagement
 		KeyEngagementEnabled:                   "false",
 		KeyEngagementReplyProbability:          "0.15",

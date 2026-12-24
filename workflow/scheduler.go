@@ -64,9 +64,11 @@ type Scheduler struct {
 	// healCache 按 nodeID 缓存诊断结论与细化次数，避免同一节点被反复诊断/无限细化。
 	healCache sync.Map // nodeID -> healCacheEntry
 
-	mu         sync.Mutex    // 保护 wf.Nodes 状态读写
-	sem        chan struct{} // 并发限流 semaphore
-	terminate  chan struct{} // 终止信号（close to broadcast）
+	mu         sync.Mutex     // 保护 wf.Nodes、inFlight 与 resources 状态读写
+	inFlight   int            // 当前在途节点数（与 resources 同受 mu 保护，原子分配槽位）
+	resources  resourceLedger // 共享工作区读写锁账本（零值可用，受 mu 保护）
+	slotFreed  chan struct{}  // 节点结束释放槽位/资源锁后立即唤醒主循环（缓冲 1）
+	terminate  chan struct{}  // 终止信号（close to broadcast）
 	terminated bool
 
 	// 上游配额熔断（详见 quota_break.go）。
@@ -120,7 +122,7 @@ func NewScheduler(wf *Workflow, executor NodeExecutor, repo *Repository, cfg Sch
 		emitter:       emitter,
 		metrics:       metrics,
 		analyzer:      analyzer,
-		sem:           make(chan struct{}, maxParallel),
+		slotFreed:     make(chan struct{}, 1),
 		terminate:     make(chan struct{}),
 		quotaBreakCh:  make(chan struct{}),
 		retryRequests: make(chan string, 16),
@@ -204,21 +206,21 @@ func (s *Scheduler) Run(ctx context.Context) WorkflowStatus {
 		// 处理手动重试请求
 		s.drainRetryRequests()
 
-		// 获取就绪节点并启动执行
+		// 在同一把锁内原子判定并发槽位与工作区读写锁：
+		// 未选中的就绪节点保持 NodePending，绝不提前标记 NodeReady 或占锁等槽位。
 		s.mu.Lock()
-		ready := ReadyNodes(s.wf)
-		for _, node := range ready {
-			node.Status = NodeReady
-		}
+		dispatched := s.dispatchReadyLocked()
 		s.mu.Unlock()
 
-		for _, node := range ready {
+		for _, node := range dispatched {
+			node := node
 			s.wg.Go(func() {
+				defer s.releaseSlot(node.ID)
 				s.runNode(ctx, node)
 			})
 		}
 
-		// 等待下一轮检查
+		// 等待下一轮检查（任一节点释放槽位/资源锁时会通过 slotFreed 立即唤醒）
 		select {
 		case <-ctx.Done():
 			s.handleTerminate()
@@ -226,6 +228,8 @@ func (s *Scheduler) Run(ctx context.Context) WorkflowStatus {
 		case <-s.terminate:
 			s.handleTerminate()
 			goto done
+		case <-s.slotFreed:
+			// 立即尝试派发被阻塞的下一个就绪节点
 		case <-ticker.C:
 			// 继续循环
 		}
@@ -263,6 +267,69 @@ done:
 	return finalStatus
 }
 
+// dispatchReadyLocked 在持有 s.mu 的前提下原子选取可并发执行的就绪节点。
+//
+// 不变量：
+//   - 同时满足 inFlight < maxParallel 与资源锁不冲突时，才分配槽位、登记资源锁并置 NodeReady；
+//   - 未选中的节点保持 NodePending；
+//   - 若有写节点因在途读锁等待，禁止排在其后的新读节点插队启动（防止写节点饥饿）。
+func (s *Scheduler) dispatchReadyLocked() []*DAGNode {
+	maxParallel := s.maxParallel
+	if maxParallel <= 0 {
+		maxParallel = 3
+	}
+	if s.inFlight >= maxParallel {
+		return nil
+	}
+	ready := ReadyNodes(s.wf)
+	if len(ready) == 0 {
+		return nil
+	}
+	serialize := !s.ec.DisableWriteSerialization
+	dispatched := make([]*DAGNode, 0, len(ready))
+	writerWaiting := false
+
+	for _, node := range ready {
+		if s.inFlight >= maxParallel {
+			break
+		}
+		if serialize {
+			claim := classifyNodeResources(node)
+			if !claim.isWrite && writerWaiting {
+				continue
+			}
+			if !s.resources.canAcquire(node.ID, claim) {
+				if claim.isWrite {
+					writerWaiting = true
+				}
+				continue
+			}
+			s.resources.acquire(node.ID, claim)
+		}
+		node.Status = NodeReady
+		s.inFlight++
+		dispatched = append(dispatched, node)
+	}
+	return dispatched
+}
+
+// releaseSlot 释放节点占用的并发槽位与工作区资源锁，并通知主调度循环立即重试派发。
+func (s *Scheduler) releaseSlot(nodeID string) {
+	s.mu.Lock()
+	s.resources.release(nodeID)
+	if s.inFlight > 0 {
+		s.inFlight--
+	}
+	s.mu.Unlock()
+
+	if s.slotFreed != nil {
+		select {
+		case s.slotFreed <- struct{}{}:
+		default:
+		}
+	}
+}
+
 // runNode 执行单个节点的完整生命周期：
 // 1. 错误重试循环（MaxRetries，指数退避）
 // 2. Review 自循环（如果 review=true）
@@ -288,23 +355,13 @@ func (s *Scheduler) runNode(ctx context.Context, node *DAGNode) {
 		s.detectAndReportWriteConflicts(ctx, node)
 	}()
 
-	if s.isTerminated() {
-		return
-	}
-
-	// 获取 semaphore
-	select {
-	case s.sem <- struct{}{}:
-		defer func() { <-s.sem }()
-	case <-s.terminate:
-		return
-	case <-ctx.Done():
+	if s.isTerminated() || ctx.Err() != nil {
 		return
 	}
 
 	s.mu.Lock()
 	// 再次检查终止状态，防止 handleTerminate 在 isTerminated() 检查
-	// 和获取 semaphore 之间的窗口期已将节点设为 NodeSkipped。
+	// 和加锁之间的窗口期已将节点设为 NodeSkipped。
 	if s.terminated {
 		s.mu.Unlock()
 		return
@@ -580,6 +637,7 @@ func (s *Scheduler) runNode(ctx context.Context, node *DAGNode) {
 func (s *Scheduler) nodeExecCopy(node *DAGNode, effectiveTask string) *DAGNode {
 	s.mu.Lock()
 	cp := *node
+	cp.WriteScope = append([]string(nil), node.WriteScope...)
 	cp.WrittenOps = cloneWrittenOps(node.WrittenOps)
 	cp.PriorWrites = cloneWrittenOps(node.PriorWrites)
 	s.mu.Unlock()

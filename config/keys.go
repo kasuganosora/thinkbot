@@ -100,6 +100,10 @@ const (
 	// defaultReviewTimeoutMS is 30 minutes, relaxed from the previous hardcoded 10 minutes
 	// so a heavy review can finish without being cut off mid-pass.
 	defaultReviewTimeoutMS = 1800000
+
+	// KeyWorkflowSerializeWrites controls whether nodes with write capability are serialized
+	// by WriteScope (default true; read-only/analysis nodes still run in parallel).
+	KeyWorkflowSerializeWrites = "workflow.serialize_writes"
 )
 
 // Engagement 键。

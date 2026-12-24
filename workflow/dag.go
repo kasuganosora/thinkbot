@@ -416,6 +416,9 @@ func (wf *Workflow) ReplaceNodeWithSubgraph(oldID string, sub []*DAGNode) error 
 		//
 		// 子图是同一任务拆细而来，权限面理应一致，不能被自愈放大。
 		rn.ToolProfile = old.ToolProfile
+		if len(rn.WriteScope) == 0 && len(old.WriteScope) > 0 {
+			rn.WriteScope = append([]string(nil), old.WriteScope...)
+		}
 
 		rn.Dependencies = make([]string, len(sn.Dependencies))
 		for j, dep := range sn.Dependencies {

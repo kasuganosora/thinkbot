@@ -150,6 +150,9 @@ type EngineConfig struct {
 	// LogFilePath is the application log file shown to the self-heal diagnosis.
 	// Empty means no log file is configured; the prompt must not invent a path.
 	LogFilePath string
+	// DisableWriteSerialization disables workspace write-lock serialization when true.
+	// Zero value (false) keeps write serialization enabled by default.
+	DisableWriteSerialization bool
 }
 
 // Setup 创建并装配工作流引擎的所有组件。
@@ -332,8 +335,9 @@ func engineConfigFromWorkflowConfig(wc config.WorkflowConfig, modelDef *config.M
 		AnalyzerStuckTimeout: time.Duration(wc.AnalyzerStuckTimeoutMS) * time.Millisecond,
 		AnalyzerMaxDuration:  time.Duration(wc.AnalyzerMaxDurationMS) * time.Millisecond,
 		GoalMaxIterations:    wc.GoalMaxIterations,
-		ReviewTimeout:        time.Duration(wc.ReviewTimeoutMS) * time.Millisecond,
-		DefaultToolProfile:   wc.DefaultToolProfile,
+		ReviewTimeout:             time.Duration(wc.ReviewTimeoutMS) * time.Millisecond,
+		DefaultToolProfile:        wc.DefaultToolProfile,
+		DisableWriteSerialization: wc.DisableWriteSerialization,
 	}
 }
 

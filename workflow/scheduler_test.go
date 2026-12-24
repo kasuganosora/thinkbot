@@ -86,7 +86,7 @@ func newMockScheduler(wf *Workflow, exec NodeExecutor) *Scheduler {
 		logger:        noopLogger(),
 		emitter:       emitter,
 		metrics:       &ManagerMetrics{},
-		sem:           make(chan struct{}, 3),
+		slotFreed:     make(chan struct{}, 1),
 		terminate:     make(chan struct{}),
 		quotaBreakCh:  make(chan struct{}),
 		retryRequests: make(chan string, 16),

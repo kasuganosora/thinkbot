@@ -89,7 +89,7 @@ func newTestScheduler(wf *Workflow, emitter *outbound.EventEmitter) *Scheduler {
 		logger:        noopLogger(),
 		emitter:       emitter,
 		metrics:       &ManagerMetrics{},
-		sem:           make(chan struct{}, 3),
+		slotFreed:     make(chan struct{}, 1),
 		terminate:     make(chan struct{}),
 		retryRequests: make(chan string, 16),
 	}

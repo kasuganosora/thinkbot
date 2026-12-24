@@ -215,6 +215,11 @@ Execution: (n1∥n2∥n3∥n4) → n5
   feedback to its direct upstream work nodes.
 - toolProfile: [optional] the workspace-tool tier this node needs — one of
   "readonly" | "analysis" | "edit" | "full". See the section below.
+- writeScope: [optional] array of relative workspace directory/file path prefixes this
+  write node will modify (e.g. ["frontend/"], ["api/", "cmd/"]). Read-only and analysis
+  nodes run in parallel automatically; write nodes with disjoint writeScope prefixes also
+  run in parallel, while overlapping or omitted writeScope runs serially to prevent
+  concurrent file conflicts.
 
 ## Tool Profile (least privilege)
 
@@ -231,9 +236,9 @@ including shell execution and file deletion. Declare only what the task actually
 Rules:
 
 - **Default to the narrowest tier that still lets the node finish.**
-- Analysis / review / reporting tasks that only read code → "readonly".
-- Tasks that must run commands (tests, lint, builds, inspections) without modifying files → "analysis".
-- Tasks that create or modify files (and may also run commands) → "edit".
+- Analysis / review / reporting tasks that only read code → "readonly" (runs concurrently).
+- Tasks that must run commands (tests, lint, builds, inspections) without modifying files → "analysis" (runs concurrently).
+- Tasks that create or modify files (and may also run commands) → "edit"; when multiple write nodes target disjoint subdirectories, declare "writeScope" (e.g. ["frontend/"]) so they can safely run in parallel.
 - Use "full" **only** when the task genuinely needs to delete or move files.
 - If you omit this field, the node gets "full" (current behavior). Declaring a narrower
   tier is always preferred when the task allows it.
@@ -253,7 +258,8 @@ You MUST return the DAG wrapped in <result> tags, with exactly this JSON structu
       "maxRetries": 2,
       "maxIterations": 3,
       "feedback": [],
-      "toolProfile": "edit"
+      "toolProfile": "edit",
+      "writeScope": []
     }
   ]
 }
@@ -330,6 +336,8 @@ type dagNodeSpec struct {
 	// 空值合法，表示 full（不过滤）——存量数据与未声明场景都依赖这个默认。
 	// 非空但非法的取值在下方 convert 阶段直接报错，不静默降级。
 	ToolProfile string `json:"toolProfile"`
+	// WriteScope 写节点声明的相对目录/文件路径前缀列表（可选）。
+	WriteScope []string `json:"writeScope,omitempty"`
 }
 
 // dagSpec 是分析器输出的 DAG 规范（从 LLM JSON 解析）。
@@ -592,6 +600,7 @@ func (a *Analyzer) AnalyzePlan(ctx context.Context, requirement string, goalMode
 				MaxIterations: maxIter,
 				Feedback:      sn.Feedback,
 				ToolProfile:   profile,
+				WriteScope:    sn.WriteScope,
 			})
 		}
 
@@ -1171,6 +1180,7 @@ func mapsToDagNodes(objs []map[string]any) []dagNodeSpec {
 			Dependencies: coalesceStringSlice(obj, "dependencies"),
 			Feedback:     coalesceStringSlice(obj, "feedback"),
 			ToolProfile:  coalesceString(obj, "toolProfile"),
+			WriteScope:   coalesceStringSlice(obj, "writeScope"),
 		}
 		if v, ok := obj["review"].(bool); ok {
 			node.Review = v
