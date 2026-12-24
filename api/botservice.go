@@ -1649,6 +1649,29 @@ func (s *BotService) WorkflowEngine(botID string) *workflow.Manager {
 	return nil
 }
 
+// WorkflowEngineExact 仅返回精确匹配指定 botID 的已装配工作流引擎；该 bot 未启动时返回 nil。
+func (s *BotService) WorkflowEngineExact(botID string) *workflow.Manager {
+	if botID == "" {
+		return nil
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.wfEngines[botID]
+}
+
+// AllWorkflowEngines 返回当前所有在线 bot 的工作流引擎映射浅拷贝（botID -> *workflow.Manager）。
+func (s *BotService) AllWorkflowEngines() map[string]*workflow.Manager {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make(map[string]*workflow.Manager, len(s.wfEngines))
+	for id, mgr := range s.wfEngines {
+		if mgr != nil {
+			out[id] = mgr
+		}
+	}
+	return out
+}
+
 // 工具调用步数预算的全局默认值。
 // soft：常规任务在此内自然收尾；hard：复杂任务持续产生新调用时自动延长至该安全网。
 const (

@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"strings"
 	"sync"
 	"time"
 
@@ -12,6 +13,7 @@ import (
 
 	"github.com/kasuganosora/thinkbot/agent/outbound"
 	"github.com/kasuganosora/thinkbot/config"
+	"github.com/kasuganosora/thinkbot/dao"
 	"github.com/kasuganosora/thinkbot/subagent"
 	"github.com/kasuganosora/thinkbot/workflow"
 )
@@ -107,6 +109,53 @@ func (ws *WorkflowService) Manager() (*workflow.Manager, error) {
 	return mgr, nil
 }
 
+// ManagerForBot 返回归属指定 botID 的工作流管理器；该 bot 未启动时退回到通用 Manager()。
+func (ws *WorkflowService) ManagerForBot(botID string) (*workflow.Manager, error) {
+	botID = strings.TrimSpace(botID)
+	if botID != "" && ws.botSvc != nil {
+		if exact := ws.botSvc.WorkflowEngineExact(botID); exact != nil {
+			return exact, nil
+		}
+	}
+	return ws.Manager()
+}
+
+// ManagerForWorkflow 先解析目标工作流的归属 BotID，再精确路由到该 Bot 的工作流管理器，
+// 避免多 Bot 同时运行时把控制请求发错引擎（丢失活跃 Scheduler 或挂错工作区沙箱）。
+func (ws *WorkflowService) ManagerForWorkflow(wfID string) (*workflow.Manager, error) {
+	wfID = strings.TrimSpace(wfID)
+	if wfID != "" {
+		if botID := ws.resolveWorkflowBotID(wfID); botID != "" {
+			return ws.ManagerForBot(botID)
+		}
+	}
+	return ws.Manager()
+}
+
+// resolveWorkflowBotID 查询指定工作流的 BotID：优先查 DB，若 DB 无记录（纯内存测试场景）
+// 则扫描各在线 Bot 引擎的内存仓储。
+func (ws *WorkflowService) resolveWorkflowBotID(wfID string) string {
+	if ws.db != nil {
+		var model dao.WorkflowModel
+		if err := ws.db.First(&model, "id = ?", wfID).Error; err == nil {
+			if wf, derr := workflow.FromModel(&model); derr == nil && wf != nil && wf.BotID != "" {
+				return wf.BotID
+			}
+		}
+	}
+	if ws.botSvc != nil {
+		for botID, mgr := range ws.botSvc.AllWorkflowEngines() {
+			if mgr == nil {
+				continue
+			}
+			if st, err := mgr.GetStatus(wfID); err == nil && st != nil {
+				return botID
+			}
+		}
+	}
+	return ""
+}
+
 // Close 关闭工作流引擎。
 func (ws *WorkflowService) Close() {
 	ws.mu.Lock()
@@ -116,8 +165,29 @@ func (ws *WorkflowService) Close() {
 	}
 }
 
-// Recover 恢复中断的工作流。
+// Recover 恢复中断的工作流（优先按 Bot 归属分派给对应在线 Bot 的工作流引擎）。
 func (ws *WorkflowService) Recover(ctx context.Context) (*workflow.RecoveryResult, error) {
+	if ws.botSvc != nil {
+		engines := ws.botSvc.AllWorkflowEngines()
+		if len(engines) > 0 {
+			combined := &workflow.RecoveryResult{}
+			for botID, mgr := range engines {
+				res, err := mgr.RecoverForBot(ctx, botID)
+				if err != nil {
+					ws.logger.Warnw("workflow recovery failed for bot engine", "bot_id", botID, "err", err)
+					continue
+				}
+				mergeRecoveryResult(combined, res)
+			}
+			// 兜底：无 BotID 或所属 Bot 未在线的存量工作流交给通用引擎处理。
+			if fallback, err := ws.Manager(); err == nil && fallback != nil {
+				if res, err := fallback.Recover(ctx); err == nil {
+					mergeRecoveryResult(combined, res)
+				}
+			}
+			return combined, nil
+		}
+	}
 	mgr, err := ws.Manager()
 	if err != nil {
 		return nil, err
@@ -125,8 +195,19 @@ func (ws *WorkflowService) Recover(ctx context.Context) (*workflow.RecoveryResul
 	return mgr.Recover(ctx)
 }
 
-// StartSweeper 启动卡死工作流看门狗（进程级）。引擎懒初始化，故每次 tick 时取管理器；
-// 若引擎尚未就绪（未配置 LLM）则跳过本轮。应在服务启动时调用一次。
+func mergeRecoveryResult(dst, src *workflow.RecoveryResult) {
+	if dst == nil || src == nil {
+		return
+	}
+	dst.Total += src.Total
+	dst.Resumed += src.Resumed
+	dst.Reanalyzed += src.Reanalyzed
+	dst.Failed += src.Failed
+	dst.Continued += src.Continued
+	dst.WorkflowIDs = append(dst.WorkflowIDs, src.WorkflowIDs...)
+}
+
+// StartSweeper 启动卡死工作流看门狗（进程级）。按在线 Bot 引擎分派扫描，避免跨 Bot 误判。
 func (ws *WorkflowService) StartSweeper(ctx context.Context) {
 	ws.logger.Infow("workflow stuck-watchdog starting", "interval", "2m")
 	go func() {
@@ -137,6 +218,15 @@ func (ws *WorkflowService) StartSweeper(ctx context.Context) {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
+				if ws.botSvc != nil {
+					engines := ws.botSvc.AllWorkflowEngines()
+					if len(engines) > 0 {
+						for botID, mgr := range engines {
+							mgr.SweepStaleForBot(ctx, botID)
+						}
+						continue
+					}
+				}
 				mgr, err := ws.Manager()
 				if err != nil {
 					// 引擎尚未初始化（未配置 LLM），下一轮再试。
@@ -148,8 +238,8 @@ func (ws *WorkflowService) StartSweeper(ctx context.Context) {
 	}()
 }
 
-// StartQuotaWatch 启动配额续跑看门狗（进程级）。委派给底层 workflow.Manager，
-// 引擎未就绪时跳过本轮。应在服务启动时调用一次。
+// StartQuotaWatch 启动配额续跑看门狗（进程级）。按在线 Bot 引擎分派续跑，
+// 确保配额恢复的工作流仍跑在归属 Bot 的工作空间沙箱上。
 func (ws *WorkflowService) StartQuotaWatch(ctx context.Context) {
 	ws.logger.Infow("workflow quota-watchdog starting", "interval", "30s")
 	go func() {
@@ -160,6 +250,15 @@ func (ws *WorkflowService) StartQuotaWatch(ctx context.Context) {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
+				if ws.botSvc != nil {
+					engines := ws.botSvc.AllWorkflowEngines()
+					if len(engines) > 0 {
+						for botID, mgr := range engines {
+							mgr.ResumeQuotaInterruptedForBot(ctx, botID)
+						}
+						continue
+					}
+				}
 				mgr, err := ws.Manager()
 				if err != nil {
 					// 引擎尚未初始化（未配置 LLM），下一轮再试。

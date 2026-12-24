@@ -59,7 +59,7 @@ func (m *Manager) Resume(wfID string) error {
 	}
 
 	switch wf.Status {
-	case WorkflowTerminated, WorkflowFailed, WorkflowInterrupted:
+	case WorkflowTerminated, WorkflowFailed, WorkflowInterrupted, WorkflowPaused:
 	default:
 		return abandon(errs.Conflict(fmt.Sprintf("workflow %s is already %s", wfID, wf.Status)))
 	}
@@ -78,6 +78,7 @@ func (m *Manager) Resume(wfID string) error {
 	reset := resetUnfinishedNodes(wf)
 	wf.ResumeCount++
 	m.detectConfigDrift(wf)
+	m.resetDelivered(wfID)
 	wf.Status = WorkflowRunning
 	wf.Error = ""
 	wf.FinishedAt = nil

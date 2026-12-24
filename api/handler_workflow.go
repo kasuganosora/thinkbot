@@ -44,7 +44,7 @@ func (s *Server) handleGetSessionWorkflow(c *gin.Context) {
 		return
 	}
 
-	mgr, err := s.workflowSvc.Manager()
+	mgr, err := s.workflowSvc.ManagerForBot(botID)
 	if err != nil {
 		Fail(c, errs.Wrap(err, "workflow engine not available"))
 		return
@@ -118,7 +118,7 @@ func (s *Server) handleListWorkflows(c *gin.Context) {
 func (s *Server) handleGetWorkflowStatus(c *gin.Context) {
 	wfID := c.Param("wfId")
 
-	mgr, err := s.workflowSvc.Manager()
+	mgr, err := s.workflowSvc.ManagerForWorkflow(wfID)
 	if err != nil {
 		Fail(c, errs.Wrap(err, "workflow engine not available"))
 		return
@@ -149,7 +149,7 @@ func (s *Server) handleGetWorkflowNodes(c *gin.Context) {
 	wfID := c.Param("wfId")
 	format := c.DefaultQuery("format", "flat")
 
-	mgr, err := s.workflowSvc.Manager()
+	mgr, err := s.workflowSvc.ManagerForWorkflow(wfID)
 	if err != nil {
 		Fail(c, errs.Wrap(err, "workflow engine not available"))
 		return
@@ -239,7 +239,7 @@ func (s *Server) handleWorkflowMetrics(c *gin.Context) {
 func (s *Server) handleContinueWorkflow(c *gin.Context) {
 	wfID := c.Param("wfId")
 
-	mgr, err := s.workflowSvc.Manager()
+	mgr, err := s.workflowSvc.ManagerForWorkflow(wfID)
 	if err != nil {
 		Fail(c, errs.Wrap(err, "workflow engine not available"))
 		return
@@ -279,7 +279,7 @@ func (s *Server) handleTerminateWorkflow(c *gin.Context) {
 		return
 	}
 
-	mgr, err := s.workflowSvc.Manager()
+	mgr, err := s.workflowSvc.ManagerForWorkflow(wfID)
 	if err != nil {
 		Fail(c, errs.Wrap(err, "workflow engine not available"))
 		return
@@ -299,7 +299,7 @@ func (s *Server) handleTerminateWorkflow(c *gin.Context) {
 // completed returns 409. An unknown id returns 404.
 //
 // @Summary      Resume a workflow
-// @Description  Continues a terminated, failed, or interrupted workflow. Completed nodes are kept; unfinished nodes return to pending. Running, analyzing, or completed workflows return 409.
+// @Description  Continues a paused, terminated, failed, or interrupted workflow. Completed nodes are kept; unfinished nodes return to pending. Running, analyzing, or completed workflows return 409.
 // @Tags         Workflow
 // @Produce      json
 // @Param        wfId  path  string  true  "Workflow ID"
@@ -316,7 +316,7 @@ func (s *Server) handleResumeWorkflow(c *gin.Context) {
 		return
 	}
 
-	mgr, err := s.workflowSvc.Manager()
+	mgr, err := s.workflowSvc.ManagerForWorkflow(wfID)
 	if err != nil {
 		Fail(c, errs.Wrap(err, "workflow engine not available"))
 		return
@@ -327,6 +327,61 @@ func (s *Server) handleResumeWorkflow(c *gin.Context) {
 	}
 	auditLog(c, s.logger, "resume_workflow", "workflow", wfID)
 	OK(c, gin.H{"workflowId": wfID, "status": "running"})
+}
+
+// handlePauseWorkflow gracefully pauses a running workflow without killing in-flight nodes.
+// POST /api/workflows/:wfId/pause
+func (s *Server) handlePauseWorkflow(c *gin.Context) {
+	wfID := c.Param("wfId")
+	if strings.TrimSpace(wfID) == "" {
+		Fail(c, errs.BadRequest("workflow id is required"))
+		return
+	}
+
+	mgr, err := s.workflowSvc.ManagerForWorkflow(wfID)
+	if err != nil {
+		Fail(c, errs.Wrap(err, "workflow engine not available"))
+		return
+	}
+	if err := mgr.Pause(wfID); err != nil {
+		Fail(c, errs.Wrap(err, "failed to pause workflow"))
+		return
+	}
+	auditLog(c, s.logger, "pause_workflow", "workflow", wfID)
+	OK(c, gin.H{"workflowId": wfID, "status": "paused"})
+}
+
+// handleSteerWorkflow injects steering guidance and incrementally replans remaining nodes.
+// POST /api/workflows/:wfId/steer
+func (s *Server) handleSteerWorkflow(c *gin.Context) {
+	wfID := c.Param("wfId")
+	if strings.TrimSpace(wfID) == "" {
+		Fail(c, errs.BadRequest("workflow id is required"))
+		return
+	}
+
+	var req workflow.SteerRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		Fail(c, errs.BadRequest("invalid steer request body"))
+		return
+	}
+	if strings.TrimSpace(req.Message) == "" {
+		Fail(c, errs.BadRequest("message is required"))
+		return
+	}
+
+	mgr, err := s.workflowSvc.ManagerForWorkflow(wfID)
+	if err != nil {
+		Fail(c, errs.Wrap(err, "workflow engine not available"))
+		return
+	}
+	res, err := mgr.Steer(c.Request.Context(), wfID, req)
+	if err != nil {
+		Fail(c, errs.Wrap(err, "failed to steer workflow"))
+		return
+	}
+	auditLog(c, s.logger, "steer_workflow", "workflow", wfID, "preserved", res.PreservedNodes, "new_nodes", res.NewNodes)
+	OK(c, res)
 }
 
 // handleRetryWorkflowNode 重试工作流中的指定节点。
@@ -346,7 +401,7 @@ func (s *Server) handleRetryWorkflowNode(c *gin.Context) {
 	wfID := c.Param("wfId")
 	nodeID := c.Param("nodeId")
 
-	mgr, err := s.workflowSvc.Manager()
+	mgr, err := s.workflowSvc.ManagerForWorkflow(wfID)
 	if err != nil {
 		Fail(c, errs.Wrap(err, "workflow engine not available"))
 		return

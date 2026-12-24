@@ -375,6 +375,8 @@ func (s *Server) registerRoutes() {
 			wfRead.POST("/:wfId/continue", s.handleContinueWorkflow)
 			wfRead.POST("/:wfId/terminate", s.handleTerminateWorkflow)
 			wfRead.POST("/:wfId/resume", s.handleResumeWorkflow)
+			wfRead.POST("/:wfId/pause", s.handlePauseWorkflow)
+			wfRead.POST("/:wfId/steer", s.handleSteerWorkflow)
 		}
 
 		// 按会话查最近一条工作流：前端刷新页面后用它恢复工作流卡片

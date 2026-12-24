@@ -407,7 +407,7 @@ func controlToolDef(mgr *Manager) tools.ToolDef {
 		Tool: llm.Tool{
 			Name:         "task_control",
 			DeferredLoad: false, // 直接暴露工作流工具，避免被 deferred 加载队列排除导致 bot 永远搜不到
-			Description:  "Perform a control operation on a task. Two actions are supported: 1) retry - rerun a specific failed/skipped sub-task; 2) terminate - terminate the whole task (all unfinished sub-tasks are marked as skipped).\n\nIMPORTANT: NEVER call terminate while the task is in the analysis phase (status=analyzing). During analysis the workflow is waiting on model inference to decompose the requirement, so there is no progress output for a while (first-token latency on reasoning models can reach tens of seconds). This is normal, not a hang, and terminating here kills a workflow that would have succeeded. Wait until it reaches running (sub-tasks generated), and only consider terminate if a node is genuinely stuck. If the requirement itself was wrong, fix it and submit again instead of terminating.",
+			Description:  "Perform a control operation on a task. Supported actions: 1) retry - rerun a specific failed/skipped sub-task; 2) pause - gracefully pause a running task (lets in-flight nodes finish without starting new ones); 3) resume - continue a paused/failed/interrupted/terminated task from its unfinished nodes; 4) steer - update guidance and incrementally replan remaining work while keeping completed nodes; 5) terminate - cancel the whole task.\n\nIMPORTANT: NEVER call terminate while the task is in the analysis phase (status=analyzing). During analysis the workflow is waiting on model inference to decompose the requirement, so there is no progress output for a while (first-token latency on reasoning models can reach tens of seconds). This is normal, not a hang, and terminating here kills a workflow that would have succeeded. Wait until it reaches running (sub-tasks generated), and only consider terminate if a node is genuinely stuck. If the requirement itself was wrong, fix it and submit again instead of terminating.",
 			Parameters: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -417,12 +417,20 @@ func controlToolDef(mgr *Manager) tools.ToolDef {
 					},
 					"action": map[string]any{
 						"type":        "string",
-						"enum":        []string{"retry", "terminate"},
-						"description": "Action type: retry (rerun a node) or terminate (terminate the workflow).",
+						"enum":        []string{"retry", "pause", "resume", "steer", "terminate"},
+						"description": "Action type: retry, pause, resume, steer, or terminate.",
 					},
 					"nodeId": map[string]any{
 						"type":        "string",
 						"description": "ID of the sub-task node to retry (required only when action=retry).",
+					},
+					"message": map[string]any{
+						"type":        "string",
+						"description": "New steering guidance for incremental replanning (required when action=steer).",
+					},
+					"force": map[string]any{
+						"type":        "boolean",
+						"description": "Only for action=steer: when true, immediately interrupt in-flight nodes instead of waiting for them to finish (default false).",
 					},
 				},
 				"required": []string{"taskId", "action"},
@@ -435,6 +443,8 @@ func controlToolDef(mgr *Manager) tools.ToolDef {
 				wfID, _ := m["taskId"].(string)
 				action, _ := m["action"].(string)
 				nodeID, _ := m["nodeId"].(string)
+				message, _ := m["message"].(string)
+				force, _ := m["force"].(bool)
 				if wfID == "" {
 					return nil, fmt.Errorf("taskId is required")
 				}
@@ -442,8 +452,10 @@ func controlToolDef(mgr *Manager) tools.ToolDef {
 					return nil, fmt.Errorf("action is required")
 				}
 				return mgr.Control(ctx, wfID, ControlRequest{
-					Action: ControlAction(action),
-					NodeID: nodeID,
+					Action:  ControlAction(action),
+					NodeID:  nodeID,
+					Message: message,
+					Force:   force,
 				})
 			}),
 		},

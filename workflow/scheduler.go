@@ -79,12 +79,15 @@ type Scheduler struct {
 	// healCache 按 nodeID 缓存诊断结论与细化次数，避免同一节点被反复诊断/无限细化。
 	healCache sync.Map // nodeID -> healCacheEntry
 
-	mu         sync.Mutex     // 保护 wf.Nodes、inFlight 与 resources 状态读写
-	inFlight   int            // 当前在途节点数（与 resources 同受 mu 保护，原子分配槽位）
-	resources  resourceLedger // 共享工作区读写锁账本（零值可用，受 mu 保护）
-	slotFreed  chan struct{}  // 节点结束释放槽位/资源锁后立即唤醒主循环（缓冲 1）
-	terminate  chan struct{}  // 终止信号（close to broadcast）
-	terminated bool
+	mu            sync.Mutex     // 保护 wf.Nodes、inFlight 与 resources 状态读写
+	inFlight      int            // 当前在途节点数（与 resources 同受 mu 保护，原子分配槽位）
+	resources     resourceLedger // 共享工作区读写锁账本（零值可用，受 mu 保护）
+	slotFreed     chan struct{}  // 节点结束释放槽位/资源锁后立即唤醒主循环（缓冲 1）
+	pauseCh       chan struct{}  // 优雅暂停信号（close to broadcast，不取消在途节点 ctx）
+	paused        bool
+	abortForSteer bool          // Force=true 的 Steer 中断在途节点时置位：不按 terminated 终结
+	terminate     chan struct{} // 终止信号（close to broadcast）
+	terminated    bool
 
 	// 上游配额熔断（详见 quota_break.go）。
 	// 与 terminate 刻意分开：terminated 语义是「用户主动终止」，会把节点设为 skipped、
@@ -138,13 +141,14 @@ func NewScheduler(wf *Workflow, executor NodeExecutor, repo *Repository, cfg Sch
 		metrics:       metrics,
 		analyzer:      analyzer,
 		slotFreed:     make(chan struct{}, 1),
+		pauseCh:       make(chan struct{}),
 		terminate:     make(chan struct{}),
 		quotaBreakCh:  make(chan struct{}),
 		retryRequests: make(chan string, 16),
 	}
 }
 
-// Run 阻塞执行工作流直到所有节点到达终态，或被 Terminate。
+// Run 阻塞执行工作流直到所有节点到达终态，或被 Pause / Terminate。
 // 返回最终的工作流状态。
 func (s *Scheduler) Run(ctx context.Context) WorkflowStatus {
 	// 把 workflow_id 注入 ctx，使下游 Executor 的日志能关联到具体工作流。
@@ -204,6 +208,11 @@ func (s *Scheduler) Run(ctx context.Context) WorkflowStatus {
 			break
 		}
 
+		// 检查优雅暂停：停止派发新节点，跳出循环等待在途节点自然落盘。
+		if s.isPaused() {
+			break
+		}
+
 		// 配额熔断：一旦运行期间触发，立即收尾（节点已退回 pending 等待恢复，
 		// 不应再被主循环挑出来反复执行）。最终态由下方配额分支统一置 interrupted。
 		if s.quotaBroken() {
@@ -238,10 +247,14 @@ func (s *Scheduler) Run(ctx context.Context) WorkflowStatus {
 		// 等待下一轮检查（任一节点释放槽位/资源锁时会通过 slotFreed 立即唤醒）
 		select {
 		case <-ctx.Done():
-			s.handleTerminate()
+			if !s.isAbortForSteer() {
+				s.handleTerminate()
+			}
 			goto done
 		case <-s.terminate:
 			s.handleTerminate()
+			goto done
+		case <-s.pauseCh:
 			goto done
 		case <-s.slotFreed:
 			// 立即尝试派发被阻塞的下一个就绪节点
@@ -252,6 +265,26 @@ func (s *Scheduler) Run(ctx context.Context) WorkflowStatus {
 
 done:
 	s.wg.Wait()
+
+	// Force=true 的 Steer 取消了 bgCtx：将所有仍在途/被取消的未完成节点通过 PR 3
+	// markInterrupted 打标记录 PriorWrites 并退回 NodePending，随后以 WorkflowPaused 收尾。
+	if s.isAbortForSteer() && !s.isTerminated() {
+		now := time.Now()
+		s.mu.Lock()
+		for _, n := range s.wf.Nodes {
+			if n == nil || n.Status.IsTerminal() {
+				continue
+			}
+			if n.Status == NodeRunning || n.Status == NodeReviewing {
+				markInterrupted(n, now)
+			}
+			n.Status = NodePending
+			n.Error = ""
+			n.StartedAt = nil
+			n.CompletedAt = nil
+		}
+		s.mu.Unlock()
+	}
 
 	// 配额熔断：运行期间触发过 → 整条工作流置 interrupted 并写回恢复时刻，
 	// 由 Manager 的配额看门狗到点自动续跑；已完成节点的产物完整保留。
@@ -271,8 +304,12 @@ done:
 	if quotaBroken && finalStatus != WorkflowInterrupted {
 		s.wf.Caveats = computeWorkflowCaveats(s.wf)
 	}
-	finishedAt := time.Now()
-	s.wf.FinishedAt = &finishedAt
+	if finalStatus.IsTerminal() {
+		finishedAt := time.Now()
+		s.wf.FinishedAt = &finishedAt
+	} else {
+		s.wf.FinishedAt = nil
+	}
 	s.wf.Status = finalStatus
 	s.mu.Unlock()
 	s.persist()
@@ -1420,20 +1457,65 @@ func configReviewTimeoutMS() int {
 	return 1800000
 }
 
+// Pause 请求优雅暂停调度：停止派发新节点，不取消在途节点 ctx，等待其自然落盘。
+func (s *Scheduler) Pause() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.terminated || s.paused {
+		return
+	}
+	s.paused = true
+	if s.pauseCh != nil {
+		close(s.pauseCh)
+	}
+}
+
+// AbortForSteer 在 Force=true 的 Steer 前置位：随后由调用方取消 bgCtx 立即打断在途节点，
+// 但收尾时归类为 WorkflowPaused（复用 PR 3 markInterrupted 打标）而非 WorkflowTerminated。
+func (s *Scheduler) AbortForSteer() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.terminated {
+		return
+	}
+	s.abortForSteer = true
+	if !s.paused {
+		s.paused = true
+		if s.pauseCh != nil {
+			close(s.pauseCh)
+		}
+	}
+}
+
+func (s *Scheduler) isPaused() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.paused
+}
+
+func (s *Scheduler) isAbortForSteer() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.abortForSteer
+}
+
 func (s *Scheduler) computeFinalStatus() WorkflowStatus {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	s.wf.Caveats = computeWorkflowCaveats(s.wf)
-
 	// 直接读取 s.terminated 字段，不能调用 s.isTerminated()（会再次 Lock 导致死锁）
 	if s.terminated {
+		s.wf.Caveats = computeWorkflowCaveats(s.wf)
 		return WorkflowTerminated
 	}
 
 	hasFailed := false
 	allCompleted := true
+	allTerminal := true
 	for _, n := range s.wf.Nodes {
+		if !n.Status.IsTerminal() {
+			allTerminal = false
+		}
 		if n.Status == NodeFailed {
 			// 软失败（outcome=ok，已放行下游）不算工作流失败：它本质是「做完了但质量/
 			// 状态被上层判定为放行」，不应把整条工作流拖入 failed 终态。硬失败（缺工具/
@@ -1447,6 +1529,13 @@ func (s *Scheduler) computeFinalStatus() WorkflowStatus {
 		}
 	}
 
+	// 若暂停期间所有节点恰好都已自然到达终态，按真实终态收尾；
+	// 只要仍有未完成（pending）节点且处于暂停态，就返回 WorkflowPaused。
+	if s.paused && !allTerminal {
+		return WorkflowPaused
+	}
+
+	s.wf.Caveats = computeWorkflowCaveats(s.wf)
 	if hasFailed {
 		return WorkflowFailed
 	}

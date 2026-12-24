@@ -35,6 +35,7 @@ type WorkflowStatus string
 const (
 	WorkflowAnalyzing   WorkflowStatus = "analyzing"   // 正在分析需求、构建 DAG
 	WorkflowRunning     WorkflowStatus = "running"     // DAG 正在执行
+	WorkflowPaused      WorkflowStatus = "paused"      // 被用户优雅暂停（等待恢复或重规划）
 	WorkflowInterrupted WorkflowStatus = "interrupted" // 进程崩溃中断（等待恢复）
 	WorkflowCompleted   WorkflowStatus = "completed"   // 全部节点成功
 	WorkflowFailed      WorkflowStatus = "failed"      // 存在失败节点
@@ -263,6 +264,9 @@ type Workflow struct {
 	// ConfigChangedOnResume 标记工作流在 Resume / Recover 时检测到引擎配置漂移，
 	// 透出至 Caveats 供用户知悉。
 	ConfigChangedOnResume bool `json:"configChangedOnResume,omitempty"`
+
+	// SteerNotes 记录用户中途通过 Steer/Replan 追加的纠偏指示历史。
+	SteerNotes []string `json:"steerNotes,omitempty"`
 
 	// Origin 提交工作流的那一轮对话的身份（平台 / 会话 / 用户）。续跑等由工作流触发的注入回合
 	// 按它做工具权限评估，拿到与原回合相同（且不超过）的工具，而不是以 "system" 身份只拿到

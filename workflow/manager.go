@@ -310,6 +310,14 @@ func (m *Manager) markDelivered(wfID string) {
 	m.consumeMu.Unlock()
 }
 
+// resetDelivered 在工作流被 Resume / restartFromNode / Steer 重启时清除已交付去重标记，
+// 确保新一轮运行进入终态后仍能正常触发 onWorkflowCompleted 续跑回调。
+func (m *Manager) resetDelivered(wfID string) {
+	m.consumeMu.Lock()
+	delete(m.consumed, wfID)
+	m.consumeMu.Unlock()
+}
+
 // tryDeliverToAgent 终态后尝试唤醒 agent 续跑。
 // 去重：若阻塞等待方已交付（或事件路径已先触发），立即返回；否则标记并调用回调。
 func (m *Manager) tryDeliverToAgent(wf *Workflow) {
@@ -542,7 +550,7 @@ func (m *Manager) runScheduler(ctx context.Context, wf *Workflow, maxParallel in
 	finalStatus := scheduler.Run(ctx)
 	m.logger.Infow("workflow finished", "workflow_id", wf.ID, "status", finalStatus)
 
-	// 发布终态事件
+	// 发布状态事件
 	switch finalStatus {
 	case WorkflowCompleted:
 		completedPayload := map[string]any{
@@ -558,6 +566,10 @@ func (m *Manager) runScheduler(ctx context.Context, wf *Workflow, maxParallel in
 		})
 	case WorkflowTerminated:
 		m.emitWorkflowEvent(ctx, wf.ID, outbound.EventWorkflowTerminated, nil)
+	case WorkflowPaused:
+		m.emitWorkflowEvent(ctx, wf.ID, outbound.EventWorkflowPaused, map[string]any{
+			"node_count": len(wf.Nodes),
+		})
 	}
 
 	switch finalStatus {
@@ -573,9 +585,12 @@ func (m *Manager) runScheduler(ctx context.Context, wf *Workflow, maxParallel in
 		}
 	}
 
-	// 唤醒 agent 续跑：仅当阻塞等待方已退出（超时/取消/历史或外部触发的工作流）
-	// 才会真正触发——正常阻塞返回路径已在 waitForTerminal 内 markDelivered，此处跳过。
-	m.tryDeliverToAgent(wf)
+	// 唤醒 agent 续跑：仅当工作流真正进入终态时才触发；
+	// 非终态退出（paused / interrupted / awaiting_input）绝不误触发续跑，
+	// 也绝不提前置位 m.consumed[wf.ID]，确保后续恢复跑完时仍能正常交付。
+	if finalStatus.IsTerminal() {
+		m.tryDeliverToAgent(wf)
+	}
 
 	m.cleanupRunning(wf.ID)
 }
@@ -607,9 +622,14 @@ func (m *Manager) Recover(ctx context.Context) (*RecoveryResult, error) {
 	var result *RecoveryResult
 	var recoverErr error
 	m.recoverOnce.Do(func() {
-		result, recoverErr = m.recover(ctx)
+		result, recoverErr = m.recover(ctx, "")
 	})
 	return result, recoverErr
+}
+
+// RecoverForBot 仅恢复归属指定 botID 的非终态工作流，供多 Bot 环境下按 Bot 引擎精确分派。
+func (m *Manager) RecoverForBot(ctx context.Context, botID string) (*RecoveryResult, error) {
+	return m.recover(ctx, botID)
 }
 
 // ============================================================================
@@ -644,6 +664,11 @@ func (m *Manager) StartSweeper(ctx context.Context) {
 // SweepStale 扫描非终态工作流，将超过无进展阈值者强制失败。
 // 供 StartSweeper 周期调用，也可手动触发调试。
 func (m *Manager) SweepStale(ctx context.Context) {
+	m.SweepStaleForBot(ctx, "")
+}
+
+// SweepStaleForBot 扫描归属指定 botID（为空时扫描全部）的非终态工作流并清理卡死项。
+func (m *Manager) SweepStaleForBot(ctx context.Context, botID string) {
 	wfs, err := m.repo.FindNonTerminal()
 	if err != nil {
 		m.logger.Warnw("stuck-watchdog: failed to list workflows", "error", err)
@@ -651,6 +676,9 @@ func (m *Manager) SweepStale(ctx context.Context) {
 	}
 	now := time.Now()
 	for _, wf := range wfs {
+		if botID != "" && wf.BotID != botID {
+			continue
+		}
 		// 配额暂停窗口内：不按「无进展」判死。工作流在等上游配额恢复，
 		// 由配额续跑看门狗（StartQuotaWatch）到点拉起，强行判死会丢掉已完成的产物。
 		if wf.QuotaResumeAt != nil && now.Before(*wf.QuotaResumeAt) {
@@ -719,6 +747,11 @@ func (m *Manager) StartQuotaWatch(ctx context.Context) {
 // ResumeQuotaInterrupted 扫描并续跑所有「配额窗口已到期」的 interrupted 工作流。
 // 供 StartQuotaWatch 周期调用，也可手动触发调试。
 func (m *Manager) ResumeQuotaInterrupted(ctx context.Context) {
+	m.ResumeQuotaInterruptedForBot(ctx, "")
+}
+
+// ResumeQuotaInterruptedForBot 扫描并续跑归属指定 botID（为空时全部）的配额到期工作流。
+func (m *Manager) ResumeQuotaInterruptedForBot(ctx context.Context, botID string) {
 	wfs, err := m.repo.FindNonTerminal()
 	if err != nil {
 		m.logger.Warnw("quota-watchdog: failed to list workflows", "error", err)
@@ -726,6 +759,9 @@ func (m *Manager) ResumeQuotaInterrupted(ctx context.Context) {
 	}
 	now := time.Now()
 	for _, wf := range wfs {
+		if botID != "" && wf.BotID != botID {
+			continue
+		}
 		if wf.Status != WorkflowInterrupted {
 			continue
 		}
@@ -876,14 +912,24 @@ func (m *Manager) forceFailStale(wf *Workflow, age time.Duration) {
 		"workflow_id", wf.ID, "prev_status", string(prevStatus), "age_min", age.Minutes())
 }
 
-func (m *Manager) recover(ctx context.Context) (*RecoveryResult, error) {
+func (m *Manager) recover(ctx context.Context, botID string) (*RecoveryResult, error) {
 	workflows, err := m.repo.FindNonTerminal()
 	if err != nil {
 		return nil, errs.Wrap(err, "failed to find non-terminal workflows")
 	}
 
+	if botID != "" {
+		filtered := make([]*Workflow, 0, len(workflows))
+		for _, wf := range workflows {
+			if wf != nil && wf.BotID == botID {
+				filtered = append(filtered, wf)
+			}
+		}
+		workflows = filtered
+	}
+
 	result := &RecoveryResult{Total: len(workflows)}
-	m.logger.Infow("starting crash recovery", "non_terminal_count", len(workflows))
+	m.logger.Infow("starting crash recovery", "non_terminal_count", len(workflows), "bot_id", botID)
 
 	for _, wf := range workflows {
 		result.WorkflowIDs = append(result.WorkflowIDs, wf.ID)
@@ -1433,13 +1479,18 @@ type ControlAction string
 
 const (
 	ActionRetry     ControlAction = "retry"
+	ActionPause     ControlAction = "pause"
+	ActionResume    ControlAction = "resume"
+	ActionSteer     ControlAction = "steer"
 	ActionTerminate ControlAction = "terminate"
 )
 
 // ControlRequest 是控制操作请求。
 type ControlRequest struct {
-	Action ControlAction `json:"action"`           // "retry" or "terminate"
-	NodeID string        `json:"nodeId,omitempty"` // retry 时指定节点 ID
+	Action  ControlAction `json:"action"`            // "retry", "pause", "resume", "steer", or "terminate"
+	NodeID  string        `json:"nodeId,omitempty"`  // retry 时指定节点 ID
+	Message string        `json:"message,omitempty"` // steer 时的纠偏指导文案
+	Force   bool          `json:"force,omitempty"`   // steer 时是否立即取消在途节点（默认 false 优雅等待）
 }
 
 // ControlResult 是控制操作结果。
@@ -1468,6 +1519,43 @@ func (m *Manager) Control(ctx context.Context, wfID string, req ControlRequest) 
 	wf.EnsureIndex()
 
 	switch req.Action {
+	case ActionPause:
+		if err := m.Pause(wfID); err != nil {
+			return nil, err
+		}
+		return &ControlResult{
+			WorkflowID: wfID,
+			Action:     string(ActionPause),
+			Success:    true,
+			Message:    "暂停信号已发送，正在等待在途节点自然完成后暂停...",
+		}, nil
+
+	case ActionResume:
+		if err := m.Resume(wfID); err != nil {
+			return nil, err
+		}
+		return &ControlResult{
+			WorkflowID: wfID,
+			Action:     string(ActionResume),
+			Success:    true,
+			Message:    "工作流已恢复执行",
+		}, nil
+
+	case ActionSteer:
+		res, err := m.Steer(ctx, wfID, SteerRequest{
+			Message: req.Message,
+			Force:   req.Force,
+		})
+		if err != nil {
+			return nil, err
+		}
+		return &ControlResult{
+			WorkflowID: wfID,
+			Action:     string(ActionSteer),
+			Success:    true,
+			Message:    res.Message,
+		}, nil
+
 	case ActionTerminate:
 		// During analysis the bot has not produced any sub-tasks yet. Stopping here
 		// is usually a false alarm (for example treating a slow first token as a stall).
@@ -1520,7 +1608,7 @@ func (m *Manager) Control(ctx context.Context, wfID string, req ControlRequest) 
 		return m.restartFromNode(wf, req.NodeID)
 
 	default:
-		return nil, errs.Newf("unknown action: %s (use 'retry' or 'terminate')", req.Action)
+		return nil, errs.Newf("unknown action: %s (use 'retry', 'pause', 'resume', 'steer', or 'terminate')", req.Action)
 	}
 }
 
@@ -1594,6 +1682,7 @@ func (m *Manager) restartFromNode(wf *Workflow, nodeID string) (*ControlResult, 
 	// 重置目标节点及被级联跳过的下游。
 	revived := resetForRetry(wf, nodeID)
 	m.detectConfigDrift(wf)
+	m.resetDelivered(wf.ID)
 
 	wf.Status = WorkflowRunning
 	wf.Error = ""
@@ -1737,8 +1826,11 @@ func (m *Manager) ActiveGoalModeForSession(botID, sessionID string) *Workflow {
 		if sessionID != "" && wf.SessionID != sessionID {
 			continue
 		}
-		if wf.Status == WorkflowRunning && wf.GoalMode {
-			return wf
+		switch wf.Status {
+		case WorkflowAnalyzing, WorkflowRunning, WorkflowPaused:
+			if wf.GoalMode {
+				return wf
+			}
 		}
 	}
 	return nil
