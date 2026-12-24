@@ -101,6 +101,8 @@ var parityCases = []struct {
 	{"unclosed internal after public", "<public>hi</public><internal>never closed"},
 	{"internal only unclosed", "<internal>never closed and more text"},
 	{"internal only closed", "<internal>只有心里话</internal>"},
+	{"bare text around closed internal", "前言 <internal>心里话</internal> 后记"},
+	{"trailing bare after closed internal", "<internal>心里话</internal>可见答复"},
 	{"text after public kept as trailing", "<public>hi</public> trailing <b>text</b>"},
 	{"empty public then real", "<public>  </public><public>real one</public><public>dup</public>"},
 	{"distinct blocks across steps", "<public>稍等，我查一下</public><public>查到了：答案是 42。</public>\n@@REPLY_CONTROL@@{\"send\": true}"},
@@ -232,16 +234,22 @@ func TestOutputCleanStream_ReplyTagsDisabled(t *testing.T) {
 	}
 }
 
-// TestOutputCleanStream_KnownLimitation：<internal> 之前、没有 <public> 的裸文本在流式时
-// 无法预知后面会不会出现 <internal>（门控会因此整段 fail-closed），所以已推送；
-// 但 internal 内容本身绝不推送，落库/回放以门控 payload 为准。
-func TestOutputCleanStream_KnownLimitation(t *testing.T) {
-	got, _ := streamClean([]string{"前言 ", "<internal>x</internal>", " 后记"}, true)
-	if got != "前言" {
-		t.Fatalf("got %q", got)
+// TestOutputCleanStream_BareTextAroundInternalParity：已闭合 <internal> 两侧的裸文本
+// 必须同时出现在流式拼接和最终出站结果里，且心里话本身绝不推送。
+func TestOutputCleanStream_BareTextAroundInternalParity(t *testing.T) {
+	raw := "前言 <internal>x</internal> 后记"
+	want := "前言\n\n后记"
+	if got := sharedClean(raw); got != want {
+		t.Fatalf("sharedClean = %q, want %q", got, want)
 	}
-	if sharedClean("前言 <internal>x</internal> 后记") != "" {
-		t.Fatal("shared cleaning should fail closed here")
+	got, outs := streamClean([]string{"前言 ", "<internal>x</internal>", " 后记"}, true)
+	if got != want {
+		t.Fatalf("stream = %q, want %q", got, want)
+	}
+	for _, o := range outs {
+		if strings.Contains(o, "x") && o != "前言" && !strings.Contains(o, "后记") {
+			t.Fatalf("internal content leaked in %q", o)
+		}
 	}
 }
 

@@ -32,6 +32,8 @@ import (
 //   - 一旦出现过 <internal> 或 <public>，区块之间的裸文本先扣住；流结束时若
 //     最后一个 </public> 之后仍有「有实质内容」的裸文本，则按 extractPublicReply
 //     同样规则补发（用空行分隔），避免模型把答复写在标签外时丢掉；
+//     若只出现过已闭合的 <internal>、从未出现 <public>，则把扣住的标签外裸文本
+//     按路径 2 同样规则补发；未闭合 <internal> 仍 fail-closed，不补发；
 //   - 其余 <tag …> / </tag> 与畸形的 /public、/internal（`>` 可缺）：去掉标签文本（对应 strayTagRe）。
 //   - 首部空白与尾部空白不放行（出站内容均 TrimSpace），中间空白在后续有正文时补发。
 //
@@ -42,14 +44,20 @@ import (
 type OutputCleanStreamFilter struct {
 	replyTags bool
 
-	mode       ocMode
-	parent     ocMode // think / internal 块结束后回到的模式
-	pending    string // 扣住的原文尾部（可能的半截标签 / 闭合标签前缀）
-	ws         string // 已处理、等待后续正文的尾部空白
-	emitted    bool   // 是否已放行过非空白正文（控制首部空白）
-	trimLead   bool   // 刚进入 <public>：跳过区块内首部空白
-	sawPrivate bool   // 出现过 <internal> / <public>：区块外裸文本不再放行
-	pubContent bool   // 当前 <public> 区块是否已有非空白内容
+	mode        ocMode
+	parent      ocMode // think / internal 块结束后回到的模式
+	pending     string // 扣住的原文尾部（可能的半截标签 / 闭合标签前缀）
+	ws          string // 已处理、等待后续正文的尾部空白
+	emitted     bool   // 是否已放行过非空白正文（控制首部空白）
+	trimLead    bool   // 刚进入 <public>：跳过区块内首部空白
+	sawPrivate  bool   // 出现过 <internal> / <public>：区块外裸文本不再放行
+	sawPublic   bool   // 出现过 <public>：走路径 1，不再按路径 2 补发标签外裸文本
+	sawInternal bool   // 出现过 <internal>
+	pubContent  bool   // 当前 <public> 区块是否已有非空白内容
+	liveBare    string // 首个 internal/public 之前已实时放行的裸文本（路径 2 判重用）
+	bareKept    publicBlockSet
+	heldSegs    []string // 已闭合 internal 之间扣住的裸文本段
+	curHeld     string   // 当前正在扣住的标签外裸文本
 
 	kept         publicBlockSet // 已推送（决定发送）的 <public> 区块
 	cur          string         // 当前 <public> 区块已清洗的内文（不含尾部空白）
@@ -121,6 +129,7 @@ func (f *OutputCleanStreamFilter) Flush() string {
 		f.trail = ""
 	}
 	f.flushTrailing(&out)
+	f.flushBareOutsideInternal(&out)
 	// 流结束：把跨 chunk 缓冲拼回，一并 Redact 后全部放行。
 	text := f.redactStream(out.String(), true)
 	*f = OutputCleanStreamFilter{replyTags: f.replyTags}
@@ -128,8 +137,7 @@ func (f *OutputCleanStreamFilter) Flush() string {
 }
 
 // flushTrailing 在流结束时把最后一个 </public> 之后扣住的实质裸文本并入公开回复。
-// 仅在已推送过至少一个 <public> 区块时生效（与 extractPublicReply 路径 1 一致；
-// 有 internal 无 public 时仍 fail-closed，不把裸文本漏出去）。
+// 仅在已推送过至少一个 <public> 区块时生效（与 extractPublicReply 路径 1 一致）。
 func (f *OutputCleanStreamFilter) flushTrailing(out *strings.Builder) {
 	c := cleanPublicBlock(f.trail)
 	f.trail = ""
@@ -142,6 +150,42 @@ func (f *OutputCleanStreamFilter) flushTrailing(out *strings.Builder) {
 	out.WriteString("\n\n")
 	out.WriteString(c)
 	f.kept.add(c)
+}
+
+// finishHeld 把当前扣住的标签外裸文本收成一段，供路径 2 在流结束时裁决。
+func (f *OutputCleanStreamFilter) finishHeld() {
+	if f.curHeld == "" {
+		return
+	}
+	f.heldSegs = append(f.heldSegs, f.curHeld)
+	f.curHeld = ""
+}
+
+// flushBareOutsideInternal 在流结束时补发「已闭合 internal、无 public」时扣住的标签外裸文本。
+// 未闭合 internal 整段丢弃；闸门与 extractPublicReply 路径 2 相同。
+func (f *OutputCleanStreamFilter) flushBareOutsideInternal(out *strings.Builder) {
+	if f.sawPublic || f.kept.len() > 0 || !f.sawInternal {
+		f.heldSegs, f.curHeld = nil, ""
+		return
+	}
+	if f.mode == ocInternal {
+		f.heldSegs, f.curHeld = nil, ""
+		return
+	}
+	f.finishHeld()
+	for _, seg := range f.heldSegs {
+		c := cleanPublicBlock(seg)
+		if c == "" || !significantTrailingPublic(c) || f.bareKept.isDuplicate(c) {
+			continue
+		}
+		if f.emitted {
+			out.WriteString("\n\n")
+		}
+		out.WriteString(c)
+		f.bareKept.add(c)
+		f.emitted = true
+	}
+	f.heldSegs = nil
 }
 
 // process 处理 buf；final=true 表示流已结束，半截标签不再等待。
@@ -440,17 +484,28 @@ func (f *OutputCleanStreamFilter) applyTag(kind tagKind, out *strings.Builder) {
 	case tagInternalOpen:
 		if f.mode == ocOutside {
 			f.sawPrivate = true
+			f.sawInternal = true
 			f.ws = ""
 			// 不清空 trail：</public> 与后续 <internal> 之间的裸文本仍属 trailing。
+			if !f.sawPublic {
+				if f.liveBare != "" && f.bareKept.len() == 0 {
+					if c := cleanPublicBlock(f.liveBare); c != "" {
+						f.bareKept.add(c)
+					}
+				}
+				f.finishHeld()
+			}
 		}
 		f.parent = f.mode
 		f.mode = ocInternal
 	case tagPublicOpen:
 		if f.mode == ocOutside {
 			f.sawPrivate = true
+			f.sawPublic = true
 			f.mode = ocPublic
 			f.ws = ""
 			f.trail = "" // 区块之间的裸文本丢弃（只要后面还有 <public>）
+			f.heldSegs, f.curHeld = nil, ""
 			f.trimLead = true
 			f.pubContent = false
 			f.cur = ""
@@ -501,8 +556,12 @@ func (f *OutputCleanStreamFilter) emit(s string, out *strings.Builder) {
 		return
 	}
 	if f.mode == ocOutside && f.replyTags && f.sawPrivate {
-		// 扣住：可能是末个 </public> 后的答复正文，Flush 时再裁决。
-		f.trail += s
+		// 扣住：可能是末个 </public> 后的答复正文，或闭合 internal 之外的裸文本。
+		if f.sawPublic {
+			f.trail += s
+		} else {
+			f.curHeld += s
+		}
 		return
 	}
 	if f.mode == ocPublic && f.trimLead {
@@ -526,6 +585,9 @@ func (f *OutputCleanStreamFilter) emit(s string, out *strings.Builder) {
 	visible := f.ws + body
 	f.ws = s[len(body):]
 	f.emitted = true
+	if f.mode == ocOutside && f.replyTags && !f.sawPrivate {
+		f.liveBare += visible
+	}
 	if f.mode == ocPublic {
 		f.pubContent = true
 		f.cur += visible

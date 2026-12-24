@@ -124,7 +124,8 @@ func TestStripInternalTags(t *testing.T) {
 
 // TestExtractPublicReply 锁定「同时输出心里话和想说的话」场景的提取语义（取巧三态）：
 //   - 有 <public> 标签 → 只发 <public> 内文，<internal> 心里话丢弃（最防泄漏）
-//   - 含 <internal> 但无 <public> → 整段不发（返回空，fail-closed）
+//   - 含已闭合 <internal> 但无 <public> → 剥掉心里话，保留标签外的实质裸文本
+//   - 纯 <internal> 或未闭合 <internal> → 返回空（fail-closed）
 //   - 纯文本无标签 → 原样返回，由上层 control 块决定
 func TestExtractPublicReply(t *testing.T) {
 	cases := []struct {
@@ -138,9 +139,9 @@ func TestExtractPublicReply(t *testing.T) {
 			want:  "收到，多谢分享~",
 		},
 		{
-			name:  "internal but no public -> dropped entirely (fail-closed)",
+			name:  "internal but no public -> keep bare text outside closed internal",
 			input: "<internal>其实我不太认同</internal>好的，我来帮你看看。",
-			want:  "",
+			want:  "好的，我来帮你看看。",
 		},
 		{
 			name:  "internal only no public -> empty",

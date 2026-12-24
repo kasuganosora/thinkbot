@@ -39,6 +39,51 @@ const (
 // publicOpenLiteral 是大小写不敏感扫描用的 <public> 开标签（比较前先做 ASCII 小写）。
 const publicOpenLiteral = "<public>"
 
+// hasUnclosedInternal 报告 s 里是否存在未闭合的宽松 `<internal` 区域（`>` 可缺）。
+// 未闭合时心里话边界不明，出站必须整段 fail-closed，不能把标签外的半句放出去。
+func hasUnclosedInternal(s string) bool {
+	rest := s
+	for len(rest) > 0 {
+		rel := memory.IndexLooseInternalOpen(rest)
+		if rel < 0 {
+			return false
+		}
+		seg := rest[rel:]
+		end, closed, ok := memory.ConsumeLooseInternal(seg)
+		if !ok {
+			return false
+		}
+		if !closed || end <= 0 || end > len(seg) {
+			return true
+		}
+		rest = seg[end:]
+	}
+	return false
+}
+
+// bareSegmentsOutsideInternal 按出现顺序返回所有闭合 `<internal>` 区块之外的原文片段。
+// 调用方须先确认没有未闭合 internal；本函数在遇到未闭合区域时停止，其后内容不取。
+func bareSegmentsOutsideInternal(clean string) []string {
+	var segs []string
+	i := 0
+	for i < len(clean) {
+		rel := memory.IndexLooseInternalOpen(clean[i:])
+		if rel < 0 {
+			segs = append(segs, clean[i:])
+			break
+		}
+		if rel > 0 {
+			segs = append(segs, clean[i:i+rel])
+		}
+		end, closed, ok := memory.ConsumeLooseInternal(clean[i+rel:])
+		if !ok || !closed || end <= 0 {
+			break
+		}
+		i += rel + end
+	}
+	return segs
+}
+
 // publicBlockContents 按顺序返回 clean 中所有成对 <public> 区块的原始内文，跳过位于顶层
 // <internal> 区块内的 <public>（那是心里话的一部分，与流式过滤器的处理一致）。
 // 未闭合的 <public> / <internal> 之后的内容一律不取。

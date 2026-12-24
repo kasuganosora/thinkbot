@@ -129,7 +129,7 @@ func TestOutputCleanStream_MultiBlockParity(t *testing.T) {
 	}
 	for k, v := range histMultiBlockReplies {
 		// garbled* 是模型崩坏输出，<public> 之前有大段裸文本（流式已知限制：见
-		// TestOutputCleanStream_KnownLimitation），且 strayTagRe 会把 "/data/..." 吞到下一个 '>'，
+		// leading bare text before tags），且 strayTagRe 会把 "/data/..." 吞到下一个 '>'，
 		// 两者与多区块无关、改动前就不一致；只在下面单独断言最终答复不丢。
 		if strings.HasPrefix(k, "garbled") {
 			continue

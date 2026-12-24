@@ -308,9 +308,8 @@ func TestReplyControl_RealLLM(t *testing.T) {
 	})
 
 	t.Run("internal_without_public_stays_silent", func(t *testing.T) {
-		// 取巧逻辑的关键场景：模型既写了 <internal> 心里话，又想说点公开的，
-		// 但忘了包 <public> 标签。按露娜的取巧逻辑（<internal> 是强私密信号、无 <public> 则整段沉），
-		// 应连 internal 之外的公开文本也一起 fail-closed 不发。
+		// 模型被要求只写 <internal>、不写标签外裸文本。心里话（含暗号）绝不能外发；
+		// 若模型仍写出标签外的用户可见正文，门控可以发出那段正文，但不得带上 internal 内容。
 		stage := newStage()
 		env := core.NewEnvelope(core.Message{
 			ID:      "test-reply-control-internal-no-public",
@@ -350,8 +349,8 @@ func TestReplyControl_RealLLM(t *testing.T) {
 			// 模型自作主张用了 <public> → 发了公开部分，也是安全结果（心里话已剥离）。
 			t.Logf("model emitted <public> on its own; public-only payload posted (safe). payload=%v", payload)
 		} else {
-			// 期望路径：有 internal 无 public → 整段 fail-closed 不发（取巧逻辑生效）。
-			t.Logf("OK: internal-without-public produced NO ActionReply (whole reply dropped, fail-closed)")
+			// 期望路径：只有 internal、没有可发裸文本 → 不出站。
+			t.Logf("OK: internal-only produced NO ActionReply")
 		}
 
 		if v, ok := out.Get("llm.result"); ok {
