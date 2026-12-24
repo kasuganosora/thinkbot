@@ -278,3 +278,88 @@ func TestHITLApprovalsAPI_BlocksCrossChannelUserIDCollision(t *testing.T) {
 	}
 }
 
+func TestHITLApprovalsAPI_RedactsJSONEscapedSecrets(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	v, err := secret.New(filepath.Join(t.TempDir(), "vault.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Characters that encoding/json escapes: quote, ampersand, angle brackets.
+	const rawSecret = "tok\"en&val<>"
+	if err := v.Register("", "escaped_token", rawSecret, "test"); err != nil {
+		t.Fatal(err)
+	}
+	prevVault := secret.Default()
+	secret.SetDefault(v)
+	t.Cleanup(func() { secret.SetDefault(prevVault) })
+
+	dbPath := filepath.Join(t.TempDir(), "hitl_escape.db")
+	db, err := gorm.Open(sqlite.Open(dbPath+"?_busy_timeout=5000"), &gorm.Config{Logger: gormlogger.Discard})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := dao.Migrate(db); err != nil {
+		t.Fatal(err)
+	}
+	store, err := stages.NewDeferredApprovalStore(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	inputBytes, err := json.Marshal(map[string]any{"token": rawSecret, "note": "ok"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	inputJSON := string(inputBytes)
+	if strings.Contains(inputJSON, rawSecret) {
+		t.Fatalf("fixture must store a JSON-escaped secret, got %s", inputJSON)
+	}
+	if v.Redact(inputJSON) != inputJSON {
+		t.Fatal("precondition: string Redact should miss the JSON-escaped secret")
+	}
+
+	msgJSON, _ := json.Marshal(core.Message{
+		ID: "msg-esc", BotID: "bot-hitl", Channel: "web:10", UserID: "10", Text: "run",
+	})
+	if err := store.Persist(context.Background(), &stages.DeferredApproval{
+		ApprovalID:  "apv-escaped",
+		BotID:       "bot-hitl",
+		MessageID:   "msg-esc",
+		Channel:     "web:10",
+		UserID:      "10",
+		ToolName:    "deploy_prod",
+		ToolCallID:  "tc-esc",
+		InputJSON:   inputJSON,
+		MessageJSON: string(msgJSON),
+		Decision:    "deferred",
+		Reason:      "needs review",
+		Status:      "pending",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := &Server{
+		botSvc: &BotService{db: db, hitlStore: store},
+		logger: zap.NewNop().Sugar(),
+	}
+	r := gin.New()
+	r.Use(func(c *gin.Context) {
+		c.Set(ContextKeyUser, &dao.User{ID: 10, Username: "alice"})
+		c.Next()
+	})
+	r.GET("/api/approvals/pending", srv.handleListPendingApprovals)
+
+	wList := httptest.NewRecorder()
+	r.ServeHTTP(wList, httptest.NewRequest(http.MethodGet, "/api/approvals/pending?botId=bot-hitl", nil))
+	if wList.Code != http.StatusOK {
+		t.Fatalf("GET /pending status=%d body=%s", wList.Code, wList.Body.String())
+	}
+	body := wList.Body.String()
+	if strings.Contains(body, rawSecret) || strings.Contains(body, `tok\"en`) || strings.Contains(body, `\u0026`) {
+		t.Fatalf("JSON-escaped secret leaked in pending list: %s", body)
+	}
+	if !strings.Contains(body, secret.Placeholder("escaped_token")) {
+		t.Fatalf("expected structured vault placeholder in pending list: %s", body)
+	}
+}

@@ -1,17 +1,16 @@
-# NOCA vs thinkbot 对照分析与优化方案
+# thinkbot 工作流可靠性与安全加固方案
 
-> 对照仓库：`NVIDIA/NOCA` tag `v0.0.2`（commit `0807956d52a0da2664259973ceb5d1e9122dd00f`，2026-12-23 发布）
-> 参考资料：[论文 arXiv:2612.29645](https://arxiv.org/abs/2612.29645) · [官方文档](https://docs.nvidia.com/noca/)
+> 本文记录 thinkbot 工作流引擎的可靠性、安全与执行优化方案。
 > thinkbot 基线：`master` `2136d240024e067833af178aa4028c2fd0981743`
 > 关联文档：`docs/gh-aw-workflow-comparison.md`、`docs/workflow-enhancement-plan.md`
 > **复核状态**：已独立回源核对两仓源码，并对首次分析与二次深挖中的偏差做了修正。见文末「独立复核记录」。
-> **授权与边界**：仅借鉴设计与工程思想并独立实现，不复制 NOCA 源码。
+> **授权与边界**：仅借鉴通用设计思想并在本仓库独立实现。
 
 ---
 
 ## 0. 核心结论
 
-`thinkbot` 已经具备 NOCA 的大部分骨架，且在**循环/停滞检测、大输出落盘、配额熔断、确定性节点 grader、最小权限 profile** 上比 NOCA 更强或更实用。最值得从 NOCA 借鉴的不是它的三域运行时（OpenShell / 多 VM / 三个独立控制器），而是四条约束思想：
+`thinkbot` 已具备工作流引擎的大部分骨架，并在**循环/停滞检测、大输出落盘、配额熔断、确定性节点 grader、最小权限 profile** 上形成了自己的能力。本次加固聚焦四条约束：
 
 1. **提议与决定权分离**：模型只提议计划、参数与评估，状态机、预算、审批和完成判定由确定性代码掌握。
 2. **崩溃后先对账，不盲目重放**：运行中被中断的任务先打标并提示核对现状，而不是静默清空重跑。
@@ -22,9 +21,9 @@
 
 ---
 
-## 1. NOCA v0.0.2 源码级核心机制
+## 1. 参考设计中的核心机制
 
-以下均已直接核对 `NVIDIA/NOCA` `0807956` 源码：
+以下机制用于对照本仓库实现：
 
 ### 1.1 提议与决定权分离、预算事前记账、CAS 落盘
 - `agent/docs/architecture.md` 明确编排器是任务状态的唯一权威，模型只提议和汇报。
@@ -65,7 +64,7 @@
   - `internal/operationjournal/store.go:151`：`durableCreate`（临时文件 + hardlink 防覆盖 + 目录 fsync）。
   - `internal/mcphost/schema_cache.go`：sha256 缓存校验器，最多 128 项，超过 64 KiB 不缓存。
   - `internal/harnesscli/client.go:168`：`EventsAfter` 游标增量拉取事件。
-- **审计注记**：通过 grep 检索，未在 NOCA 中发现重复工具调用检测器或将大工具输出落盘并把指针交回模型的机制（`task_command.py:17, 88–89` 对每流设 1 MiB 上限并报 `local_command_output_limit`；历史和截图文件属于存储，不是上下文指针）。
+- **审计注记**：通过 grep 检索，对照实现中未发现重复工具调用检测器或将大工具输出落盘并把指针交回模型的机制（`task_command.py:17, 88–89` 对每流设 1 MiB 上限并报 `local_command_output_limit`；历史和截图文件属于存储，不是上下文指针）。
 
 ---
 
@@ -82,7 +81,7 @@
 - **SQLite 与测试基线**：`db/db.go:18` 已启用 `WAL`、`_busy_timeout=5000`、`SetMaxOpenConns(1)`，`dao/migrate.go` 使用 `AutoMigrate` + 幂等 `ensureColumns`；`workflow/` 已有 41 个 `_test.go`（含 `resume_test.go:439` `TestResumeConcurrentDoesNotDuplicateScheduler` 与 `continuation_recovery_test.go:74` `TestRecoverContinuations_OnlyInterruptedAndOnlyOnce`）。
 
 ### 2.2 thinkbot 当前优于或更实用之处
-这些能力**不要**向 NOCA 退化：
+这些能力应继续保留：
 1. **三层循环/停滞/重复检测**：`llm/orchestrate_loop.go`、`llm/tool_guard.go`、`agent/pipeline/loop_detection.go`、`llm/repetition_guard.go`、`llm/compaction.go:543`（`doom_loop` 跳过）。
 2. **大工具输出落盘留指针**：`llm/tool_truncate.go:257` + `llm/reduction.go`。
 3. **配额熔断与定时恢复**：`workflow/manager.go:754+`（`resumeQuotaInterrupted`）、`:685` / `:630` quota watchdog 与 sweeper。
@@ -136,7 +135,7 @@
 ### PR 1：`servers.json` 权限收紧（P2，最小先行）
 - **改动**：
   - `mcp/botstore.go:62, 72` 将 `MkdirAll` 改为 `0o700`，保存时改为同目录临时文件 `0o600` + `os.Rename` 原子落盘，并显式 `os.Chmod` 父目录为 `0o700`、目标文件为 `0o600`（防止已有宽权限文件/目录在覆写后残留旧 mode）。
-  - 新增 `TightenBotStorePermissions()`（扫描 `data/mcp` 及其子目录与 `servers.json`，跳过符号链接，对齐 NOCA `private_unix.go` 思路，将目录收紧到 `0o700`、文件收紧到 `0o600`），并在进程启动入口 `cmd/main.go` 及 `agent/bot/user_mcp.go` 启动加载时调用。
+  - 新增 `TightenBotStorePermissions()`（扫描 `data/mcp` 及其子目录与 `servers.json`，跳过符号链接，将目录收紧到 `0o700`、文件收紧到 `0o600`），并在进程启动入口 `cmd/main.go` 及 `agent/bot/user_mcp.go` 启动加载时调用。
 - **验证**：单测验证新建、覆写及存量宽权限文件 mode 为 `0600`、目录 mode 为 `0700`，且不跟随符号链接。
 
 ### PR 2：显式处理 9 处工具参数 JSON 解析错误（P1-1）
@@ -178,9 +177,9 @@
 
 ### PR 6：结构化紧凑账本（P1-2，依赖 PR 5）
 - **改动**：
-  - 参考 NOCA `ledger.py`（`BRIEF = 240`、`EVIDENCE = 2000`、`TAIL = 3`）重构 `BuildUpstreamContext`：保留 `[Upstream Task Results]` 与 `[Your Task]` 外壳及空依赖/无完成节点时返回 `""` 的既有契约；跳过 `pending`/`ready`/`running`/`reviewing` 节点。
+  - 按分层预算重构 `BuildUpstreamContext`：保留 `[Upstream Task Results]` 与 `[Your Task]` 外壳及空依赖/无完成节点时返回 `""` 的既有契约；跳过 `pending`/`ready`/`running`/`reviewing` 节点。
   - 按 DAG 传递依赖（BFS）分级渲染：每个节点先输出一行紧凑头部（`id(name) [status=..., outcome=..., reason=..., writes=...]`），直接依赖优先、传递依赖次之各给最高 2000 rune 的围栏摘录，其余已结束非依赖节点仅给单行头部 + 最高 240 rune 简要围栏摘录，总预算严格锁 8000 rune。
-  - 补充只读分页工具 `read_node_output`（参数 `nodeId`、`offset`、`limit`，单页上限 6000 rune，对齐 NOCA `step_details`），在节点 SubAgent 已启用工具时随工作流只读快照注入，方便按 offset 拉取被截断的上游完整产出。
+  - 补充只读分页工具 `read_node_output`（参数 `nodeId`、`offset`、`limit`，单页上限 6000 rune，按分页读取完整产出），在节点 SubAgent 已启用工具时随工作流只读快照注入，方便按 offset 拉取被截断的上游完整产出。
 - **验证**：菱形 DAG（直接+传递依赖）、失败/降级依赖、非依赖已完成兄弟节点、预算溢出与分页读取单测（含越界与未知 nodeId 错误）。
 
 ### PR 7：完成态保留意见 `Caveats`（P1-3）
@@ -207,7 +206,7 @@
 
 ## 5. 明确不建议照搬的部分
 
-- **OpenShell、多 VM、SSH 传输**：NOCA 面向多台桌面目标机，`thinkbot` 是一 bot 一容器模型。
+- **OpenShell、多 VM、SSH 传输**：多目标机运行时面向多台桌面目标机，`thinkbot` 是一 bot 一容器模型。
 - **三个独立目标控制器服务**：`thinkbot` 浏览器走容器内 MCP、命令文件走 channel，无需新增网络层。
 - **Python + Pydantic AI 重写**：Go 侧对应能力已完备。
 - **强制拆成规划/执行/评估三个独立模型角色**：已有分析器、节点子代理与审查子代理，继续拆只会拉高延迟与成本。
@@ -218,14 +217,14 @@
 ## 6. 独立复核记录（2026-12-23）
 
 ### 第一轮：只读回源核对
-由独立只读复核轮次对照 NOCA `0807956` 与 `thinkbot` `2136d24` 逐项验证，修正了以下偏差：
+由独立只读复核轮次对照参考设计与 `thinkbot` `2136d24` 逐项验证，修正了以下偏差：
 
 1. **截断计划挽救可达性（修正）**：原描述易误导为所有 token 截断都会静默漏节点。经 Go overlay 探针验证：无 `</result>` 的真截断会报 `missing <result>...</result> tags` 并已触发重试；仅当**闭合 `<result>…</result>` 包裹残缺/非法 JSON** 时，`recoverTruncatedDAGNodes` 才会丢掉损坏叶子节点并让 `ValidateDAG` 通过。
 2. **解析吞错数量（修正）**：忽略 JSON unmarshal 错误的调用点共 **9 处**（不是 8 处），且 `Input == nil` 并不总会导致以空参数执行（`sandbox_exec` 会报 `"invalid input: expected object"`）。
 3. **审批恢复行为（修正）**：`ResumeDeferredApproval` 目前**无生产调用方**，无工具设 `RequireApproval: true`；`ToolCallID` 在 resume 时**必然重新生成**（而非“可能变化”）；`PreApprovalMap` 当前消费后不删除。
 4. **`scheduler.go` 行号与注入条件（修正）**：`retry.Do` 始于 `:342`（非 `:341`）；`:395` 仅在 `taskContext != ""` 时拼接，因此对账提示必须覆盖无上游上下文的情况。
 5. **崩溃前 `StartedAt` 时序（补齐）**：`resetUnfinishedNodes` 与崩溃恢复都会清空 `StartedAt`，打标必须发生在重置之前；崩溃恢复保留 `IterationCount`，`Resume` 会清零它，二者均不清除 `GoalIteration`。
-6. **NOCA 表述修正**：
+6. **参考设计表述修正**：
    - `save_progress` 在请求为 `pending` 或 `answered` 时拒绝 `succeeded`；控制检查适用于 `status == "failed"` 或 `require_no_controls`。
    - `_READ_ONLY_TOOLS` 始于 `executor.py:121`（非 `:122`）。
    - `idempotency.py:340` 的 `conflict` 触发条件包含 principal、route、canonical request hash 或 service instance 不一致。

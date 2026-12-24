@@ -45,9 +45,10 @@ func ParseToolCallArgs(raw string) (any, string, string) {
 //     except that duplicate object keys at any nesting depth are rejected.
 //   - Only three conservative, semantics-preserving repairs are attempted:
 //     1. Top-level JSON string wrapping a valid JSON object (double-encoded).
+//     Double-encoded non-object JSON (array/number/bool/string/null) is rejected.
 //     2. Trailing commas outside string literals immediately before '}' or ']'.
 //     3. Missing closing '}' / ']' delimiters at the end when all string
-//        literals are already closed and the last token is a complete value.
+//     literals are already closed and the last token is a complete value.
 //   - Duplicate keys and truncated string literals are NEVER repaired.
 func ParseToolArguments(raw string) (any, error) {
 	trimmed := strings.TrimSpace(raw)
@@ -73,7 +74,13 @@ func ParseToolArguments(raw string) (any, error) {
 						return m, nil
 					}
 				}
-				return nil, ierr
+				if ierr != nil {
+					return nil, ierr
+				}
+				return nil, fmt.Errorf("double-encoded tool arguments must be a JSON object")
+			}
+			if innerJSON, ierr := decodeStrictJSON(inner); ierr == nil {
+				return nil, fmt.Errorf("double-encoded tool arguments must be a JSON object, got %T", innerJSON)
 			}
 		}
 		return val, nil

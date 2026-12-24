@@ -207,6 +207,71 @@ func TestBuildUpstreamContext_LedgerBudgetOverflowCap(t *testing.T) {
 	}
 }
 
+func TestBuildUpstreamContext_TruncationOffsetMatchesReadNodeOutput(t *testing.T) {
+	wf := NewWorkflow("wf-offset", "req", []*DAGNode{
+		{ID: "up", Name: "upstream"},
+		{ID: "down", Name: "consumer", Dependencies: []string{"up"}, Task: "Continue from upstream"},
+	})
+	wf.RebuildIndex()
+
+	up, _ := wf.GetNode("up")
+	up.Status = NodeFailed
+	up.Error = "boom-failure"
+	up.Result = strings.Repeat("R", 2500)
+
+	down, _ := wf.GetNode("down")
+	ctx := BuildUpstreamContext(wf, down)
+	if ctx == "" {
+		t.Fatal("expected non-empty ledger context")
+	}
+
+	hintIdx := strings.Index(ctx, "call read_node_output with nodeId=\"up\" offset=")
+	if hintIdx < 0 {
+		t.Fatalf("expected truncation hint for failed upstream node:\n%s", ctx)
+	}
+	offsetStr := ctx[hintIdx+len("call read_node_output with nodeId=\"up\" offset="):]
+	end := strings.IndexAny(offsetStr, ")\n")
+	if end < 0 {
+		t.Fatalf("could not parse offset from hint: %q", offsetStr)
+	}
+	var offset int
+	if _, err := fmt.Sscanf(offsetStr[:end], "%d", &offset); err != nil {
+		t.Fatalf("parse offset: %v from %q", err, offsetStr[:end])
+	}
+
+	page, err := ReadNodeOutput(wf, "up", offset, 20)
+	if err != nil {
+		t.Fatalf("ReadNodeOutput(offset=%d): %v", offset, err)
+	}
+	if page.Content == "" || page.Content[0] != 'R' {
+		t.Fatalf("offset %d should land on unread Result runes, got content %q", offset, page.Content)
+	}
+
+	// The excerpt prefixes "error: ...\n" before Result. read_node_output pages
+	// Result directly, so the hinted offset must equal the number of Result
+	// runes already shown, not the combined excerpt length.
+	prefix := "error: boom-failure\n"
+	fenceStart := strings.Index(ctx, prefix)
+	if fenceStart < 0 {
+		t.Fatalf("expected error-prefixed excerpt in ledger:\n%s", ctx)
+	}
+	rest := ctx[fenceStart+len(prefix):]
+	shown := rest
+	if i := strings.Index(shown, "..."); i >= 0 {
+		shown = shown[:i]
+	}
+	resultShown := utf8.RuneCountInString(shown)
+	if resultShown == 0 {
+		t.Fatalf("could not measure shown Result runes from excerpt")
+	}
+	if offset != resultShown {
+		t.Fatalf("read_node_output offset=%d, want shown Result runes %d (excerpt includes %q prefix)", offset, resultShown, prefix)
+	}
+	if offset >= 1997 {
+		t.Fatalf("offset=%d still counts the error prefix; read_node_output would skip unread Result runes", offset)
+	}
+}
+
 func TestReadNodeOutput_PaginationUTF8AndErrors(t *testing.T) {
 	wf := NewWorkflow("wf-page", "req", []*DAGNode{
 		{ID: "n1", Name: "chinese"},
