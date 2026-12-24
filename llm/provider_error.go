@@ -442,6 +442,97 @@ func ParseRetryAfterHeader(headers http.Header) time.Duration {
 	return 0
 }
 
+const maxToolSchemaInspectBytes = 4096
+
+var toolSchemaLocusTokens = []string{
+	"tools[",
+	"tools.",
+	"tool_schema",
+	"tool schema",
+	"tool definition",
+	"function schema",
+	"function.parameters",
+	"function_declarations",
+	"input_schema",
+	"response_schema",
+	"parameters.",
+	"parameters[",
+	"json schema",
+	"invalid schema",
+	"unsupported schema",
+	"in schema",
+	"schema:",
+	"schema ",
+}
+
+var toolSchemaKeywordTokens = []string{
+	"pattern",
+	"regex",
+	"minlength",
+	"maxlength",
+	"minitems",
+	"maxitems",
+	"uniqueitems",
+	"additionalproperties",
+	"$schema",
+	"oneof",
+	"anyof",
+	"allof",
+	"unknown keyword",
+	"unrecognized keyword",
+	"unsupported keyword",
+	"unknown name",
+	"invalid schema",
+	"invalid json schema",
+	"unsupported schema",
+	"not supported in schema",
+	"missing properties",
+	"properties is required",
+	"unsupported format",
+	`"format"`,
+	`'format'`,
+}
+
+// DetectToolSchemaRejection classifies in memory whether an HTTP 400/422 provider error
+// indicates rejection of a tool JSON Schema validation keyword. It returns only a boolean
+// and never retains or exposes upstream raw body text.
+func DetectToolSchemaRejection(statusCode int, fields ProviderErrorFields, rawBody []byte) bool {
+	if statusCode != http.StatusBadRequest && statusCode != http.StatusUnprocessableEntity {
+		return false
+	}
+	if len(rawBody) == 0 && strings.TrimSpace(fields.Param) == "" {
+		return false
+	}
+	if len(rawBody) > maxToolSchemaInspectBytes {
+		rawBody = rawBody[:maxToolSchemaInspectBytes]
+	}
+	lowerBody := strings.ToLower(string(rawBody))
+	lowerParam := strings.ToLower(strings.TrimSpace(fields.Param))
+
+	hasLocus := strings.Contains(lowerParam, "tool") ||
+		strings.Contains(lowerParam, "function") ||
+		strings.Contains(lowerParam, "schema") ||
+		strings.Contains(lowerParam, "parameters")
+	if !hasLocus {
+		for _, tok := range toolSchemaLocusTokens {
+			if strings.Contains(lowerBody, tok) {
+				hasLocus = true
+				break
+			}
+		}
+	}
+	if !hasLocus {
+		return false
+	}
+
+	for _, kw := range toolSchemaKeywordTokens {
+		if strings.Contains(lowerBody, kw) {
+			return true
+		}
+	}
+	return false
+}
+
 // ClassifyProviderHTTPFailure classifies an HTTP error response in memory without
 // copying raw body text or free-text error messages into the returned LLMError.
 func ClassifyProviderHTTPFailure(provider string, statusCode int, body []byte, headers http.Header) *LLMError {
@@ -453,6 +544,7 @@ func ClassifyProviderHTTPFailure(provider string, statusCode int, body []byte, h
 	}
 	err := NewLLMError(reason, provider, SafeProviderMessage(reason, statusCode, fields.Code), opts...)
 	err.SafeDetail = detail
+	err.ToolSchemaRejected = DetectToolSchemaRejection(statusCode, fields, body)
 	return err
 }
 

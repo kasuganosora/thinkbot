@@ -300,12 +300,18 @@ func parseStreamAPIError(err error) error {
 }
 
 func googleErrorToLLMError(apiErr *APIError) *llm.LLMError {
-	return llm.NewLLMError(
+	le := llm.NewLLMError(
 		googleStatusToReason(apiErr.Status),
 		"google",
 		apiErr.Message,
 		llm.WithCause(apiErr),
 	)
+	statusCode := apiErr.Code
+	if statusCode == 0 && apiErr.Status == "INVALID_ARGUMENT" {
+		statusCode = 400
+	}
+	le.ToolSchemaRejected = llm.DetectToolSchemaRejection(statusCode, llm.ProviderErrorFields{Type: apiErr.Status}, []byte(apiErr.Message))
+	return le
 }
 
 func googleStatusToReason(status string) llm.ErrorReason {
