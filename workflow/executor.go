@@ -206,12 +206,19 @@ func (e *Executor) toolsForNode(node *DAGNode) []string {
 }
 
 // nodeDelegateOpts 构造节点 SubAgent 的委托选项。
-// 仅当上层注入了只读节点读取器且 SubAgentManager 已配置 ToolManager（即本节点运行在工具回路）时，
-// 才附加 read_node_output 工具——纯 LLM 场景不额外注入工具，避免改变纯文本单测与轻量调用行为。
+// 仅当上层注入了只读节点读取器或用户输入陷阱且 SubAgentManager 已配置 ToolManager（即本节点运行在工具回路）时，
+// 才附加相应工作流内置工具——纯 LLM 场景不额外注入工具，避免改变纯文本单测与轻量调用行为。
 func (e *Executor) nodeDelegateOpts(ctx context.Context, node *DAGNode, nudge string) []subagent.Option {
 	opts := append(nodeStepGuards(nudge), subagent.WithToolAllowlist(e.toolsForNode(node)...))
-	if reader := nodeOutputReaderFromContext(ctx); reader != nil && e.saMgr != nil && e.saMgr.HasToolResolver() {
-		opts = append(opts, subagent.WithTools(newReadNodeOutputTool(reader)))
+	if e.saMgr != nil && e.saMgr.HasToolResolver() {
+		if reader := nodeOutputReaderFromContext(ctx); reader != nil {
+			opts = append(opts, subagent.WithTools(newReadNodeOutputTool(reader)))
+		}
+		if trap := nodeInputTrapFromContext(ctx); trap != nil {
+			opts = append(opts, subagent.WithTools(
+				newAskUserInputTool(trap, node.ID, node.Name, nodeUserAnswersFromContext(ctx)),
+			))
+		}
 	}
 	return opts
 }

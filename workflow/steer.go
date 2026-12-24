@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/kasuganosora/thinkbot/agent/outbound"
+	"github.com/kasuganosora/thinkbot/internal/interaction"
 	"github.com/kasuganosora/thinkbot/subagent"
 	"github.com/kasuganosora/thinkbot/util/errs"
 	"github.com/kasuganosora/thinkbot/util/strutil"
@@ -108,7 +109,7 @@ func (m *Manager) Steer(ctx context.Context, wfID string, req SteerRequest) (*St
 	}
 
 	switch wf.Status {
-	case WorkflowRunning, WorkflowPaused, WorkflowInterrupted, WorkflowFailed:
+	case WorkflowRunning, WorkflowPaused, WorkflowAwaitingInput, WorkflowInterrupted, WorkflowFailed:
 	default:
 		return nil, errs.Conflict(fmt.Sprintf("workflow %s in status %s cannot be steered", wfID, wf.Status))
 	}
@@ -229,6 +230,11 @@ func (m *Manager) Steer(ctx context.Context, wfID string, req SteerRequest) (*St
 	}
 
 	// 校验通过，应用到 latest 并落库重启。
+	var pendingQID string
+	if latest.PendingInput != nil {
+		pendingQID = latest.PendingInput.QuestionID
+		latest.PendingInput = nil
+	}
 	latest.Nodes = combined
 	latest.RebuildIndex()
 	if err := latest.Compile(); err != nil {
@@ -246,6 +252,10 @@ func (m *Manager) Steer(ctx context.Context, wfID string, req SteerRequest) (*St
 
 	if err := m.repo.SaveWithOptions(latest, SaveOptions{AllowReopen: true}); err != nil {
 		return abandon(errs.Wrap(err, "failed to persist replanned workflow"))
+	}
+	if pendingQID != "" {
+		_ = interaction.Default().Cancel(pendingQID)
+		interaction.Default().CleanupFinal(pendingQID)
 	}
 
 	m.emitWorkflowEvent(ctx, wfID, outbound.EventWorkflowReplanned, map[string]any{

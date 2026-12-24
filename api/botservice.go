@@ -138,6 +138,10 @@ type BotService struct {
 	// 且照样被 review 判 completed（空壳产物混进终态，等于静默丢工作成果）。
 	// → WorkflowService 必须优先复用这里的引擎，而不是自建残废实例。
 	wfEngines map[string]*workflow.Manager // botID → 已装配 ToolMgr 的工作流引擎
+	// llmStages 保存每个已启动 bot 的 *stages.LLMStage，供 HITL REST API 路由 ResumeDeferredApproval。
+	llmStages map[string]*stages.LLMStage
+	// hitlStore 进程内共享的 HITL 审批持久化存储（懒初始化复用 s.db）。
+	hitlStore stages.DeferredApprovalStore
 
 	// chatHistory 用于续跑注入时加载会话历史并落库续跑指令。
 	chatHistory *ChatHistoryService
@@ -227,6 +231,7 @@ func NewBotService(db *gorm.DB, store *config.Store, mgr *bot.BotManager, logger
 		messageStarts:      make(map[string]time.Time),
 		containerStarts:    make(map[string]containerStartAttempt),
 		wfEngines:          make(map[string]*workflow.Manager),
+		llmStages:          make(map[string]*stages.LLMStage),
 		chatHistory:        chatHistory,
 
 		memRepos:   make(map[string]*storage.SQLiteRepository),
@@ -1670,6 +1675,34 @@ func (s *BotService) AllWorkflowEngines() map[string]*workflow.Manager {
 		}
 	}
 	return out
+}
+
+// LLMStageExact 返回精确匹配指定 botID 的在线 LLMStage；该 bot 未启动时返回 nil。
+func (s *BotService) LLMStageExact(botID string) *stages.LLMStage {
+	if botID == "" {
+		return nil
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.llmStages[botID]
+}
+
+// HITLStore 返回进程内共享的 HITL 延迟审批持久化存储（懒初始化，供 API 查询与校验）。
+func (s *BotService) HITLStore() (stages.DeferredApprovalStore, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.hitlStore != nil {
+		return s.hitlStore, nil
+	}
+	if s.db == nil {
+		return nil, errs.New("hitl: database not configured")
+	}
+	st, err := stages.NewDeferredApprovalStore(s.db)
+	if err != nil {
+		return nil, err
+	}
+	s.hitlStore = st
+	return st, nil
 }
 
 // 工具调用步数预算的全局默认值。
@@ -3998,7 +4031,12 @@ func (s *BotService) StartBot(ctx context.Context, id string) error {
 			s.memRepos[id] = memRepo
 			s.llmBundles[id] = bundle
 			s.toolManagers[id] = toolMgr
+			wfMgr.SetBotID(id)
 			s.wfEngines[id] = wfMgr
+			if s.llmStages == nil {
+				s.llmStages = make(map[string]*stages.LLMStage)
+			}
+			s.llmStages[id] = llmStage
 
 			// HITL 续跑入口：人类确认后，ResumeDeferredApproval 通过此闭包重新编排原始消息。
 			// 走完整 Engine 管线（Recall → LLM → 工具），并在 ctx 中携带预批准，使被 defer
@@ -4010,6 +4048,7 @@ func (s *BotService) StartBot(ctx context.Context, id string) error {
 			})
 			s.cancelFuncs[id] = botCancel
 			s.closeFuncs[id] = func() {
+				wfMgr.Close()
 				wfCleanup()
 			}
 			if dreamBundle != nil {
@@ -4146,6 +4185,7 @@ func (s *BotService) StopBot(id string) {
 	// 该 bot 的工作流引擎随 bot 停止而失效（其 SubAgent 管理器已由 closeFuncs 关闭），
 	// 必须摘掉，否则 WorkflowService 会复用一个已关闭的引擎。
 	delete(s.wfEngines, id)
+	delete(s.llmStages, id)
 	delete(s.llmSlots, id)
 	pendingCancels := make([]context.CancelFunc, 0)
 	prefix := id + ":"

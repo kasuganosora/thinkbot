@@ -86,6 +86,8 @@ type Scheduler struct {
 	slotFreed     chan struct{}  // 节点结束释放槽位/资源锁后立即唤醒主循环（缓冲 1）
 	pauseCh       chan struct{}  // 优雅暂停信号（close to broadcast，不取消在途节点 ctx）
 	paused        bool
+	awaitCh       chan struct{} // 节点触发 ask_user_input 挂起信号（close to broadcast）
+	awaitingInput bool
 	abortForSteer bool          // Force=true 的 Steer 中断在途节点时置位：不按 terminated 终结
 	terminate     chan struct{} // 终止信号（close to broadcast）
 	terminated    bool
@@ -143,6 +145,7 @@ func NewScheduler(wf *Workflow, executor NodeExecutor, repo *Repository, cfg Sch
 		analyzer:      analyzer,
 		slotFreed:     make(chan struct{}, 1),
 		pauseCh:       make(chan struct{}),
+		awaitCh:       make(chan struct{}),
 		terminate:     make(chan struct{}),
 		quotaBreakCh:  make(chan struct{}),
 		retryRequests: make(chan string, 16),
@@ -214,8 +217,8 @@ func (s *Scheduler) Run(ctx context.Context) WorkflowStatus {
 			break
 		}
 
-		// 检查优雅暂停：停止派发新节点，跳出循环等待在途节点自然落盘。
-		if s.isPaused() {
+		// 检查优雅暂停或节点主动提问挂起：停止派发新节点，跳出循环等待在途节点自然落盘。
+		if s.isPaused() || s.isAwaitingInput() {
 			break
 		}
 
@@ -239,7 +242,10 @@ func (s *Scheduler) Run(ctx context.Context) WorkflowStatus {
 		// 在同一把锁内原子判定并发槽位与工作区读写锁：
 		// 未选中的就绪节点保持 NodePending，绝不提前标记 NodeReady 或占锁等槽位。
 		s.mu.Lock()
-		dispatched := s.dispatchReadyLocked()
+		var dispatched []*DAGNode
+		if !s.terminated && !s.paused && !s.awaitingInput && !s.quotaTripped {
+			dispatched = s.dispatchReadyLocked()
+		}
 		s.mu.Unlock()
 
 		for _, node := range dispatched {
@@ -261,6 +267,8 @@ func (s *Scheduler) Run(ctx context.Context) WorkflowStatus {
 			s.handleTerminate()
 			goto done
 		case <-s.pauseCh:
+			goto done
+		case <-s.awaitCh:
 			goto done
 		case <-s.slotFreed:
 			// 立即尝试派发被阻塞的下一个就绪节点
@@ -538,22 +546,35 @@ func (s *Scheduler) runNode(ctx context.Context, node *DAGNode) {
 		s.mu.Lock()
 		goalMaxIter := s.effectiveGoalMaxIterationsLocked()
 		finalNotice := buildFinalAttemptNotice(s.wf, node, 0, goalMaxIter)
+		nodeAnswers := s.snapshotNodeUserAnswersLocked(node.ID)
 		s.mu.Unlock()
-		combinedNotice := joinPromptNotices(reconcileNotice, finalNotice)
+		answersNotice := buildUserAnswersNotice(node.ID, nodeAnswers, originalTask, taskContext)
+		combinedNotice := joinPromptNotices(reconcileNotice, answersNotice, finalNotice)
 		effectiveTask := assembleNodeTask(taskContext, combinedNotice, originalTask)
 
 		execNode := s.nodeExecCopy(node, effectiveTask)
-		execCtx, flushed := s.withNodeWriteFlush(s.withNodeOutputReader(ctx), node)
+		baseExecCtx, flushed := s.withNodeWriteFlush(s.withNodeOutputReader(ctx), node)
+		nodeExecCtx, suspendNode := context.WithCancel(baseExecCtx)
+		trap := newNodeInputTrap(suspendNode)
+		nodeExecCtx = withNodeUserAnswers(withNodeInputTrap(nodeExecCtx, trap), nodeAnswers)
+
 		var execResult string
 		var err error
 		if loopFb != "" {
 			// 目标模式闭环：带上一轮审查意见重跑（prevResult 传空，意见即修复依据）
-			execResult, err = s.executor.ExecuteWithFeedback(execCtx, execNode, "", loopFb)
+			execResult, err = s.executor.ExecuteWithFeedback(nodeExecCtx, execNode, "", loopFb)
 		} else {
-			execResult, err = s.executor.Execute(execCtx, execNode)
+			execResult, err = s.executor.Execute(nodeExecCtx, execNode)
 		}
+		suspendNode()
 		if !flushed.Load() {
 			s.syncExecNodeWrites(node, execNode)
+		}
+		// 最优先检查上下文陷阱：ask_user_input 主动取消子 ctx 使 DelegateStream 退出，
+		// 绝不能将其当作节点失败或触发重试。
+		if trapReq := trap.Request(); trapReq != nil {
+			s.suspendNodeForInput(node, trapReq, loopFb)
+			return errAwaitingUserInput
 		}
 		if err != nil {
 			return err
@@ -567,6 +588,10 @@ func (s *Scheduler) runNode(ctx context.Context, node *DAGNode) {
 	}
 
 	if lastErr != nil {
+		// 节点主动发起 ask_user_input 挂起：已退回 pending 并刷新增量写入，不计失败、不级联跳过。
+		if errors.Is(lastErr, errAwaitingUserInput) {
+			return
+		}
 		// 如果执行期间被 terminate，handleTerminate 已设 NodeSkipped，不覆盖
 		if s.isTerminated() {
 			return
@@ -635,9 +660,8 @@ func (s *Scheduler) runNode(ctx context.Context, node *DAGNode) {
 	if node.Review {
 		finalResult, err := s.reviewLoop(ctx, node, result)
 		if err != nil {
-			// 目标模式闭环哨兵：review 不通过但仍有闭环额度，节点已被回退为 pending，
-			// 由主调度循环重新执行 Feedback 目标节点。此处直接返回，不标记失败、不级联跳过。
-			if errors.Is(err, errGoalFeedback) {
+			// 目标模式闭环或节点主动等待用户输入哨兵：节点已退回 pending，不标记失败、不级联跳过。
+			if errors.Is(err, errGoalFeedback) || errors.Is(err, errAwaitingUserInput) {
 				return
 			}
 			if s.isTerminated() {
@@ -1088,19 +1112,30 @@ func (s *Scheduler) reviewLoop(ctx context.Context, node *DAGNode, initialResult
 		s.mu.Lock()
 		goalMaxIter := s.effectiveGoalMaxIterationsLocked()
 		finalNotice := buildFinalAttemptNotice(s.wf, node, maxIter, goalMaxIter)
+		nodeAnswers := s.snapshotNodeUserAnswersLocked(node.ID)
 		taskForExec := node.Task
 		s.mu.Unlock()
-		if finalNotice != "" {
-			taskForExec = assembleNodeTask("", finalNotice, taskForExec)
+		answersNotice := buildUserAnswersNotice(node.ID, nodeAnswers, taskForExec)
+		combinedRevNotice := joinPromptNotices(answersNotice, finalNotice)
+		if combinedRevNotice != "" {
+			taskForExec = assembleNodeTask("", combinedRevNotice, taskForExec)
 		}
 
 		// 带反馈重新执行（buildIterationTask 内部会再清洗一次；
 		// 清洗幂等，重复无害，且保证任何调用路径都不会漏洗）
 		execNode := s.nodeExecCopy(node, taskForExec)
-		fbCtx, flushed := s.withNodeWriteFlush(s.withNodeOutputReader(ctx), node)
+		baseFBCtx, flushed := s.withNodeWriteFlush(s.withNodeOutputReader(ctx), node)
+		fbCtx, suspendNode := context.WithCancel(baseFBCtx)
+		trap := newNodeInputTrap(suspendNode)
+		fbCtx = withNodeUserAnswers(withNodeInputTrap(fbCtx, trap), nodeAnswers)
 		newResult, execErr := s.executor.ExecuteWithFeedback(fbCtx, execNode, result, execFeedback)
+		suspendNode()
 		if !flushed.Load() {
 			s.syncExecNodeWrites(node, execNode)
+		}
+		if trapReq := trap.Request(); trapReq != nil {
+			s.suspendNodeForInput(node, trapReq, execFeedback)
+			return result, errAwaitingUserInput
 		}
 		if execErr != nil {
 			return result, errs.Wrapf(execErr, "re-execution failed at iteration %d", iter+1)
@@ -1544,6 +1579,11 @@ func (s *Scheduler) computeFinalStatus() WorkflowStatus {
 		}
 	}
 
+	// 节点主动发起 ask_user_input 挂起，且仍有未完成（pending）节点时，返回 WorkflowAwaitingInput。
+	if s.awaitingInput && !allTerminal {
+		return WorkflowAwaitingInput
+	}
+
 	// 若暂停期间所有节点恰好都已自然到达终态，按真实终态收尾；
 	// 只要仍有未完成（pending）节点且处于暂停态，就返回 WorkflowPaused。
 	if s.paused && !allTerminal {
@@ -1558,6 +1598,78 @@ func (s *Scheduler) computeFinalStatus() WorkflowStatus {
 		return WorkflowCompleted
 	}
 	return WorkflowFailed
+}
+
+// isAwaitingInput 判断调度器是否已因节点触发 ask_user_input 进入挂起等待状态。
+func (s *Scheduler) isAwaitingInput() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.awaitingInput
+}
+
+// snapshotNodeUserAnswersLocked 返回指定节点已归档的用户回答快照（调用方须持 s.mu）。
+func (s *Scheduler) snapshotNodeUserAnswersLocked(nodeID string) []WorkflowUserAnswer {
+	if s.wf == nil || len(s.wf.UserAnswers) == 0 {
+		return nil
+	}
+	var out []WorkflowUserAnswer
+	for _, a := range s.wf.UserAnswers {
+		if a.NodeID == nodeID {
+			cp := a
+			if len(a.Selected) > 0 {
+				cp.Selected = append([]string(nil), a.Selected...)
+			}
+			out = append(out, cp)
+		}
+	}
+	return out
+}
+
+// suspendNodeForInput 在节点触发 ask_user_input 陷阱后，将增量写入刷入 PriorWrites、
+// 把节点无损退回 NodePending（不扣减尝试额度、不计失败），并通知调度器暂停派发新节点。
+func (s *Scheduler) suspendNodeForInput(node *DAGNode, req *WorkflowInputRequest, savedLoopFb string) {
+	if node == nil || req == nil {
+		return
+	}
+	s.mu.Lock()
+	if !s.terminated {
+		if node.TotalAttempts > 0 {
+			node.TotalAttempts--
+		}
+		if len(node.WrittenOps) > 0 {
+			if node.PriorWrites == nil {
+				node.PriorWrites = cloneWrittenOps(node.WrittenOps)
+			} else {
+				for path, ops := range node.WrittenOps {
+					node.PriorWrites[path] = append(node.PriorWrites[path], ops...)
+				}
+			}
+		}
+		if savedLoopFb != "" && node.LoopFeedback == "" {
+			node.LoopFeedback = savedLoopFb
+		}
+		node.Status = NodePending
+		node.Error = ""
+		node.StartedAt = nil
+		node.CompletedAt = nil
+
+		if !s.awaitingInput {
+			cp := cloneInputRequest(req)
+			cp.NodeID = node.ID
+			cp.NodeName = node.Name
+			if cp.QuestionID == "" {
+				cp.QuestionID = generateInputQuestionID(s.wf.ID, node.ID)
+			}
+			if cp.RequestedAt.IsZero() {
+				cp.RequestedAt = time.Now()
+			}
+			s.awaitingInput = true
+			s.wf.PendingInput = cp
+			close(s.awaitCh)
+		}
+	}
+	s.mu.Unlock()
+	s.persist()
 }
 
 // SubmitRetry 向调度器提交手动重试请求（线程安全）。

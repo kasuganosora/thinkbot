@@ -33,13 +33,14 @@ const (
 type WorkflowStatus string
 
 const (
-	WorkflowAnalyzing   WorkflowStatus = "analyzing"   // 正在分析需求、构建 DAG
-	WorkflowRunning     WorkflowStatus = "running"     // DAG 正在执行
-	WorkflowPaused      WorkflowStatus = "paused"      // 被用户优雅暂停（等待恢复或重规划）
-	WorkflowInterrupted WorkflowStatus = "interrupted" // 进程崩溃中断（等待恢复）
-	WorkflowCompleted   WorkflowStatus = "completed"   // 全部节点成功
-	WorkflowFailed      WorkflowStatus = "failed"      // 存在失败节点
-	WorkflowTerminated  WorkflowStatus = "terminated"  // 被手动终止
+	WorkflowAnalyzing     WorkflowStatus = "analyzing"      // 正在分析需求、构建 DAG
+	WorkflowRunning       WorkflowStatus = "running"        // DAG 正在执行
+	WorkflowPaused        WorkflowStatus = "paused"         // 被用户优雅暂停（等待恢复或重规划）
+	WorkflowAwaitingInput WorkflowStatus = "awaiting_input" // 节点主动提问，挂起等待用户补充输入
+	WorkflowInterrupted   WorkflowStatus = "interrupted"    // 进程崩溃中断（等待恢复）
+	WorkflowCompleted     WorkflowStatus = "completed"      // 全部节点成功
+	WorkflowFailed        WorkflowStatus = "failed"         // 存在失败节点
+	WorkflowTerminated    WorkflowStatus = "terminated"     // 被手动终止
 )
 
 // ============================================================================
@@ -268,6 +269,12 @@ type Workflow struct {
 	// SteerNotes 记录用户中途通过 Steer/Replan 追加的纠偏指示历史。
 	SteerNotes []string `json:"steerNotes,omitempty"`
 
+	// PendingInput 当工作流处于 WorkflowAwaitingInput 时记录挂起待答的用户提问。
+	PendingInput *WorkflowInputRequest `json:"pendingInput,omitempty"`
+
+	// UserAnswers 按节点归档用户历次对 ask_user_input 的回答，供恢复后的节点作为隔离数据消费。
+	UserAnswers []WorkflowUserAnswer `json:"userAnswers,omitempty"`
+
 	// Origin 提交工作流的那一轮对话的身份（平台 / 会话 / 用户）。续跑等由工作流触发的注入回合
 	// 按它做工具权限评估，拿到与原回合相同（且不超过）的工具，而不是以 "system" 身份只拿到
 	// 基础工具。为空（历史数据 / 非对话提交）时续跑回合保持旧行为。
@@ -282,6 +289,35 @@ type Workflow struct {
 	reverseAdj map[string][]string `json:"-"` // nodeID → 依赖该节点的节点列表（下游）
 	inDegree   map[string]int      `json:"-"` // nodeID → 入度（依赖数）
 	roots      []string            `json:"-"` // 入度为 0 的根节点
+}
+
+// WorkflowInputOption 描述工作流提问的一个候选选项。
+type WorkflowInputOption struct {
+	ID          string `json:"id"`
+	Label       string `json:"label"`
+	Description string `json:"description,omitempty"`
+}
+
+// WorkflowInputRequest 描述工作流节点触发 ask_user_input 后等待用户回答的挂起请求。
+type WorkflowInputRequest struct {
+	QuestionID  string                `json:"questionId"`
+	NodeID      string                `json:"nodeId"`
+	NodeName    string                `json:"nodeName,omitempty"`
+	Question    string                `json:"question"`
+	Options     []WorkflowInputOption `json:"options,omitempty"`
+	InputHint   string                `json:"inputHint,omitempty"`
+	RequestedAt time.Time             `json:"requestedAt"`
+}
+
+// WorkflowUserAnswer 归档用户对某个工作流节点提问的回答。
+type WorkflowUserAnswer struct {
+	QuestionID string    `json:"questionId"`
+	NodeID     string    `json:"nodeId"`
+	Question   string    `json:"question"`
+	Selected   []string  `json:"selected,omitempty"`
+	FreeText   string    `json:"freeText,omitempty"`
+	Via        string    `json:"via,omitempty"`
+	AnsweredAt time.Time `json:"answeredAt"`
 }
 
 // Origin 记录提交工作流的对话回合身份，字段与 tools.ToolSessionContext 的权限维度对应。

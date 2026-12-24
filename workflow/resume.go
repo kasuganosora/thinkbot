@@ -60,6 +60,10 @@ func (m *Manager) Resume(wfID string) error {
 
 	switch wf.Status {
 	case WorkflowTerminated, WorkflowFailed, WorkflowInterrupted, WorkflowPaused:
+	case WorkflowAwaitingInput:
+		if wf.PendingInput != nil {
+			return abandon(errs.Conflict(fmt.Sprintf("workflow %s is awaiting user input; submit an answer first", wfID)))
+		}
 	default:
 		return abandon(errs.Conflict(fmt.Sprintf("workflow %s is already %s", wfID, wf.Status)))
 	}

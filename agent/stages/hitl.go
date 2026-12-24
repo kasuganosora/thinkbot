@@ -10,6 +10,7 @@ import (
 	"gorm.io/gorm"
 
 	"github.com/kasuganosora/thinkbot/agent/core"
+	"github.com/kasuganosora/thinkbot/dao"
 	"github.com/kasuganosora/thinkbot/llm"
 )
 
@@ -29,33 +30,8 @@ import (
 // 默认路径（无 ApprovalHandler）此分支永不触发，store/resume 均为 nil，行为完全不变。
 
 // DeferredApproval 被 defer 的工具审批待确认记录（HITL 续跑锚点）。
-type DeferredApproval struct {
-	ApprovalID string `gorm:"primaryKey;size:64" json:"approvalId"`
-	BotID      string `gorm:"size:64;index" json:"botId"`
-	MessageID  string `gorm:"size:128" json:"messageId"`
-	TraceID    string `gorm:"size:128" json:"traceId"`
-	Channel    string `gorm:"size:128" json:"channel"`
-	UserID     string `gorm:"size:128" json:"userId"`
-	ToolName   string `gorm:"size:128" json:"toolName"`
-	ToolCallID string `gorm:"size:128" json:"toolCallId"`
-	InputJSON  string `gorm:"type:text" json:"input"`
-	// MessageJSON 原始入站 core.Message 的序列化，供续跑重建 Envelope（保留
-	// Metadata / reply_target 等下游路由所需字段）。
-	MessageJSON string `gorm:"type:text" json:"message"`
-	// Decision 原始 defer 决策（恒为 "deferred"）。
-	Decision string `gorm:"size:32" json:"decision"`
-	Reason   string `gorm:"type:text" json:"reason"`
-	// Status pending / resolved。
-	Status string `gorm:"size:32;index" json:"status"`
-	// ResolvedDecision / ResolvedReason 人类确认时的决策与理由。
-	ResolvedDecision string    `gorm:"size:32" json:"resolvedDecision"`
-	ResolvedReason   string    `gorm:"type:text" json:"resolvedReason"`
-	CreatedAt        time.Time `json:"createdAt"`
-	UpdatedAt        time.Time `json:"updatedAt"`
-}
-
-// TableName 指定 GORM 表名。
-func (DeferredApproval) TableName() string { return "deferred_approvals" }
+// 与 dao.DeferredApproval 保持同一底层类型，由 dao.Migrate 统一建表。
+type DeferredApproval = dao.DeferredApproval
 
 // DeferredApprovalStore 持久化被 defer 的审批，供续跑恢复。
 type DeferredApprovalStore interface {
@@ -63,6 +39,9 @@ type DeferredApprovalStore interface {
 	Persist(ctx context.Context, rec *DeferredApproval) error
 	// Load 按 ApprovalID 读取；不存在返回 (nil, nil)。
 	Load(ctx context.Context, approvalID string) (*DeferredApproval, error)
+	// ListPending 列出处于 pending 状态的待确认记录（按创建时间升序）。
+	// botID / userID 非空时分别按对应字段过滤。
+	ListPending(ctx context.Context, botID, userID string) ([]DeferredApproval, error)
 	// MarkResolved 标记记录为人类已确认（status=resolved + 决策）。
 	MarkResolved(ctx context.Context, approvalID, decision, reason string) error
 }
@@ -102,6 +81,21 @@ func (s *gormDeferredApprovalStore) Load(ctx context.Context, approvalID string)
 		return nil, err
 	}
 	return &rec, nil
+}
+
+func (s *gormDeferredApprovalStore) ListPending(ctx context.Context, botID, userID string) ([]DeferredApproval, error) {
+	q := s.db.WithContext(ctx).Where("status = ?", "pending")
+	if botID != "" {
+		q = q.Where("bot_id = ?", botID)
+	}
+	if userID != "" {
+		q = q.Where("user_id = ?", userID)
+	}
+	var rows []DeferredApproval
+	if err := q.Order("created_at ASC").Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	return rows, nil
 }
 
 // ErrApprovalNotPending is returned by MarkResolved when the approval record

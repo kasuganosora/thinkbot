@@ -100,6 +100,9 @@ func isNonRetryable(err error) bool {
 	if errors.Is(err, errMissingTool) {
 		return true
 	}
+	if errors.Is(err, errAwaitingUserInput) {
+		return true
+	}
 	// 上游数据缺失：问题在上游，重跑本节点拿不到数据。
 	if errors.Is(err, errMissingData) {
 		return true

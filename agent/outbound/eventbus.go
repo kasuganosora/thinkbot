@@ -57,8 +57,9 @@ const (
 	EventWorkflowCompleted  EventType = "workflow.completed"  // 工作流全部完成
 	EventWorkflowFailed     EventType = "workflow.failed"     // 工作流失败
 	EventWorkflowTerminated EventType = "workflow.terminated" // 工作流被终止
-	EventWorkflowPaused     EventType = "workflow.paused"     // 工作流被优雅暂停
-	EventWorkflowReplanned  EventType = "workflow.replanned"  // 工作流中途纠偏并增量重规划
+	EventWorkflowPaused        EventType = "workflow.paused"         // 工作流被优雅暂停
+	EventWorkflowAwaitingInput EventType = "workflow.awaiting_input" // 工作流挂起等待用户补充输入
+	EventWorkflowReplanned     EventType = "workflow.replanned"      // 工作流中途纠偏并增量重规划
 	EventWorkflowRecovered  EventType = "workflow.recovered"  // 工作流崩溃恢复
 
 	EventWorkflowNodeStarted   EventType = "workflow.node.started"   // 节点开始执行

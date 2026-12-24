@@ -378,6 +378,7 @@ func (s *Server) registerRoutes() {
 			wfRead.POST("/:wfId/resume", s.handleResumeWorkflow)
 			wfRead.POST("/:wfId/pause", s.handlePauseWorkflow)
 			wfRead.POST("/:wfId/steer", s.handleSteerWorkflow)
+			wfRead.POST("/:wfId/answer", s.handleAnswerWorkflowInput)
 		}
 
 		// 按会话查最近一条工作流：前端刷新页面后用它恢复工作流卡片
@@ -391,6 +392,10 @@ func (s *Server) registerRoutes() {
 		// 就是当前对话的用户，要求 admin 会让普通成员点了没反应。
 		authed.POST("/user-choice/:questionId/answer", s.handleAnswerUserChoice)
 		authed.POST("/chat/secrets/:questionId", s.handleSubmitChatSecret)
+
+		// HITL 工具审批生产接口：任意已登录用户仅可查看与处置归属本人的待审批单。
+		authed.GET("/approvals/pending", s.handleListPendingApprovals)
+		authed.POST("/approvals/:approvalId/resolve", s.handleResolveApproval)
 
 		wfAdmin := authed.Group("/workflows")
 		wfAdmin.Use(requirePermission(auth.PermBotManage))

@@ -429,6 +429,56 @@ func (s *Server) handleSteerWorkflow(c *gin.Context) {
 	OK(c, res)
 }
 
+// handleAnswerWorkflowInput 提交对处于 awaiting_input 工作流的回答并自动恢复执行。
+// POST /api/workflows/:wfId/answer
+func (s *Server) handleAnswerWorkflowInput(c *gin.Context) {
+	wfID := strings.TrimSpace(c.Param("wfId"))
+	if wfID == "" {
+		Fail(c, errs.BadRequest("workflow id is required"))
+		return
+	}
+
+	var req workflow.AnswerInputRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		Fail(c, errs.BadRequest("invalid answer request body"))
+		return
+	}
+	req.FreeText = strings.TrimSpace(req.FreeText)
+	if len(req.SelectedIDs) == 0 && req.FreeText == "" {
+		Fail(c, errs.BadRequest("selectedIds and freeText cannot both be empty"))
+		return
+	}
+	if req.Via == "" {
+		req.Via = "web"
+	}
+
+	mgr, err := s.workflowSvc.ManagerForWorkflow(wfID)
+	if err != nil {
+		Fail(c, errs.Wrap(err, "workflow engine not available"))
+		return
+	}
+
+	// 若工作流来自 Web 会话且当前请求带有登录用户，校验提问归属权，防止跨用户代答。
+	if user := currentUser(c); user != nil {
+		if wf, gerr := mgr.GetWorkflow(wfID); gerr == nil && wf != nil && wf.Origin != nil &&
+			wf.Origin.ChannelType == "web" && wf.Origin.UserID != "" {
+			uidStr := strconv.FormatUint(uint64(user.ID), 10)
+			if wf.Origin.UserID != uidStr && wf.Origin.UserID != webChatID(user.ID) {
+				Fail(c, errs.Forbidden("workflow does not belong to current user"))
+				return
+			}
+		}
+	}
+
+	res, err := mgr.AnswerInput(wfID, req)
+	if err != nil {
+		Fail(c, errs.Wrap(err, "failed to submit workflow answer"))
+		return
+	}
+	auditLog(c, s.logger, "answer_workflow_input", "workflow", wfID, "question_id", res.QuestionID)
+	OK(c, res)
+}
+
 // handleRetryWorkflowNode 重试工作流中的指定节点。
 // POST /api/workflows/:wfId/nodes/:nodeId/retry
 //

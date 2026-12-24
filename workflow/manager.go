@@ -14,6 +14,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/kasuganosora/thinkbot/agent/outbound"
+	"github.com/kasuganosora/thinkbot/internal/interaction"
 	"github.com/kasuganosora/thinkbot/secret"
 	"github.com/kasuganosora/thinkbot/util/errs"
 	"github.com/kasuganosora/thinkbot/util/strutil"
@@ -80,6 +81,11 @@ type Manager struct {
 	// lastEventPrune 记录上次按保留期清理 workflow_events 的 UnixNano，限流每小时最多执行一次。
 	lastEventPrune atomic.Int64
 
+	// botID 记录该 Manager 归属的 BotID（多 Bot 场景过滤 interaction.OnResolved 回调）。
+	botID string
+	// unsubInteraction 取消订阅 interaction.Default().OnResolved，防止 Bot 停止/测试泄漏。
+	unsubInteraction func()
+
 	// 原子计数器 — 可观测性指标
 	metrics ManagerMetrics
 }
@@ -97,6 +103,7 @@ const (
 )
 
 // staleThreshold 返回某状态允许的最大无进展时长；非监控状态返回 0。
+// WorkflowPaused 与 WorkflowAwaitingInput 属于合法的人工等待态，不按无进展判死。
 func staleThreshold(status WorkflowStatus) time.Duration {
 	switch status {
 	case WorkflowAnalyzing:
@@ -151,7 +158,7 @@ func NewManager(repo *Repository, analyzer *Analyzer, executor *Executor, tp tra
 	if executor != nil {
 		nodeExec = executor
 	}
-	return &Manager{
+	mgr := &Manager{
 		repo:              repo,
 		analyzer:          analyzer,
 		executor:          nodeExec,
@@ -165,6 +172,8 @@ func NewManager(repo *Repository, analyzer *Analyzer, executor *Executor, tp tra
 		consumed:          make(map[string]bool),
 		needsContinuation: make(map[string]bool),
 	}
+	mgr.unsubInteraction = interaction.Default().OnResolved(mgr.onInteractionResolved)
+	return mgr
 }
 
 // Metrics 返回当前指标快照的只读副本。
@@ -606,6 +615,12 @@ func (m *Manager) runScheduler(ctx context.Context, wf *Workflow, maxParallel in
 	}
 
 	m.cleanupRunning(wf.ID)
+
+	// 必须在 cleanupRunning 释放 m.running[wf.ID] 之后再向 interaction 注册问题与发布事件，
+	// 避免用户瞬时作答触发 OnResolved -> Resume 时撞上 "already running" 409。
+	if finalStatus == WorkflowAwaitingInput && wf.PendingInput != nil {
+		m.registerPendingInput(ctx, wf)
+	}
 }
 
 // ============================================================================
@@ -1234,6 +1249,9 @@ type StatusResult struct {
 
 	// Caveats 终态保留意见清单（残缺规划、降级完成节点、中断恢复、并发写冲突）。
 	Caveats []string `json:"caveats,omitempty"`
+
+	// PendingInput 当工作流处于 awaiting_input 时返回当前等待用户回答的问题详情。
+	PendingInput *WorkflowInputRequest `json:"pendingInput,omitempty"`
 }
 
 // ProgressInfo 是工作流进度信息。
@@ -1320,6 +1338,7 @@ func (m *Manager) GetStatus(wfID string) (*StatusResult, error) {
 		WriteConflicts: wf.WriteConflicts,
 		PlanPartial:    wf.PlanPartial,
 		Caveats:        append([]string(nil), wf.Caveats...),
+		PendingInput:   cloneInputRequest(wf.PendingInput),
 	}, nil
 }
 
@@ -1451,11 +1470,19 @@ func (m *Manager) Terminate(wfID string) error {
 	// When no scheduler owns the workflow yet (analyzing phase or orphaned DB
 	// row), mark the private copy loaded from m.repo.Get so a crash cannot
 	// revive it without touching inst.wf concurrently.
+	var pendingQID string
+	if wf.PendingInput != nil {
+		pendingQID = wf.PendingInput.QuestionID
+		wf.PendingInput = nil
+	}
 	if !schedulerRunning {
 		markWorkflowTerminated(wf)
 	}
 	if err := m.repo.Save(wf); err != nil {
 		return errs.Wrap(err, "failed to persist terminated workflow")
+	}
+	if pendingQID != "" {
+		m.cancelPendingInput(pendingQID)
 	}
 	m.emitWorkflowEvent(context.Background(), wfID, outbound.EventWorkflowTerminated, map[string]any{
 		"error": wf.Error,
@@ -1892,7 +1919,7 @@ func (m *Manager) ActiveGoalModeForSession(botID, sessionID string) *Workflow {
 			continue
 		}
 		switch wf.Status {
-		case WorkflowAnalyzing, WorkflowRunning, WorkflowPaused:
+		case WorkflowAnalyzing, WorkflowRunning, WorkflowPaused, WorkflowAwaitingInput:
 			if wf.GoalMode {
 				return wf
 			}

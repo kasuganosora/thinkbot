@@ -112,6 +112,9 @@ func pausedOrWaitingHint(status WorkflowStatus) (string, bool) {
 		return "The task has been paused. Do NOT call task again (that would start a NEW task). " +
 			"Tell the user the task is paused; it can be resumed or steered via task_control, " +
 			"and when it later finishes its result will be delivered back to this conversation automatically.", true
+	case WorkflowAwaitingInput:
+		return "The task is suspended awaiting user input (see pendingInput). Do NOT call task again (that would start a NEW task). " +
+			"Relay the pending question and options to the user; once they reply, the workflow will automatically resume and deliver the final result.", true
 	default:
 		return "", false
 	}
