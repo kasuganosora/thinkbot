@@ -492,7 +492,12 @@ func (s *Scheduler) runNode(ctx context.Context, node *DAGNode) {
 		s.mu.Unlock()
 
 		reconcileNotice := buildReconciliationNotice(interruptedRuns, interruptedAt, priorWrites, originalTask, taskContext)
-		effectiveTask := assembleNodeTask(taskContext, reconcileNotice, originalTask)
+		s.mu.Lock()
+		goalMaxIter := s.effectiveGoalMaxIterationsLocked()
+		finalNotice := buildFinalAttemptNotice(s.wf, node, 0, goalMaxIter)
+		s.mu.Unlock()
+		combinedNotice := joinPromptNotices(reconcileNotice, finalNotice)
+		effectiveTask := assembleNodeTask(taskContext, combinedNotice, originalTask)
 
 		execNode := s.nodeExecCopy(node, effectiveTask)
 		execCtx, flushed := s.withNodeWriteFlush(s.withNodeOutputReader(ctx), node)
@@ -662,6 +667,7 @@ func (s *Scheduler) nodeExecCopy(node *DAGNode, effectiveTask string) *DAGNode {
 	s.mu.Lock()
 	cp := *node
 	cp.WriteScope = append([]string(nil), node.WriteScope...)
+	cp.Skills = append([]string(nil), node.Skills...)
 	cp.WrittenOps = cloneWrittenOps(node.WrittenOps)
 	cp.PriorWrites = cloneWrittenOps(node.PriorWrites)
 	s.mu.Unlock()
@@ -1036,9 +1042,18 @@ func (s *Scheduler) reviewLoop(ctx context.Context, node *DAGNode, initialResult
 			}
 		}
 
+		s.mu.Lock()
+		goalMaxIter := s.effectiveGoalMaxIterationsLocked()
+		finalNotice := buildFinalAttemptNotice(s.wf, node, maxIter, goalMaxIter)
+		taskForExec := node.Task
+		s.mu.Unlock()
+		if finalNotice != "" {
+			taskForExec = assembleNodeTask("", finalNotice, taskForExec)
+		}
+
 		// 带反馈重新执行（buildIterationTask 内部会再清洗一次；
 		// 清洗幂等，重复无害，且保证任何调用路径都不会漏洗）
-		execNode := s.nodeExecCopy(node, node.Task)
+		execNode := s.nodeExecCopy(node, taskForExec)
 		fbCtx, flushed := s.withNodeWriteFlush(s.withNodeOutputReader(ctx), node)
 		newResult, execErr := s.executor.ExecuteWithFeedback(fbCtx, execNode, result, execFeedback)
 		if !flushed.Load() {
@@ -1080,17 +1095,27 @@ func (s *Scheduler) reviewLoop(ctx context.Context, node *DAGNode, initialResult
 		node.ID, maxIter, strutil.Truncate(feedback, 200))
 }
 
-// goalCanIterate 返回目标模式是否还有闭环额度。优先使用工作流级 GoalMaxIterations，
-// 否则回退到引擎默认配置，最后兜底为 5。
-func (s *Scheduler) goalCanIterate() bool {
-	max := s.wf.GoalMaxIterations
+// effectiveGoalMaxIterationsLocked 返回目标模式生效的最大闭环轮数（调用方持有 s.mu）。
+func (s *Scheduler) effectiveGoalMaxIterationsLocked() int {
+	max := 0
+	if s.wf != nil {
+		max = s.wf.GoalMaxIterations
+	}
 	if max <= 0 {
 		max = s.ec.GoalMaxIterations
 	}
 	if max <= 0 {
 		max = 5
 	}
-	return s.wf.GoalIteration < max
+	return max
+}
+
+// goalCanIterate 返回目标模式是否还有闭环额度。优先使用工作流级 GoalMaxIterations，
+// 否则回退到引擎默认配置，最后兜底为 5。
+func (s *Scheduler) goalCanIterate() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.wf.GoalIteration < s.effectiveGoalMaxIterationsLocked()
 }
 
 // goalFeedbackReset 执行目标模式闭环的「回退」：

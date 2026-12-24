@@ -80,6 +80,10 @@ type DAGNode struct {
 	// 时自动退化为全局排他写锁。
 	WriteScope []string `json:"writeScope,omitempty"`
 
+	// Skills 声明该节点绑定的技能名列表（经 Analyzer 白名单过滤，最多 3 个）。
+	// 审查阶段会提取对应技能的 ## Verification 段落围栏注入 review user prompt。
+	Skills []string `json:"skills,omitempty"`
+
 	// Feedback 声明该节点 review 不通过时回退到的「上游节点」列表（目标模式闭环）。
 	// 仅当所属工作流开启 GoalMode 且本节点 Review=true 时生效。
 	// 反馈边是「受控闭环」：它不计入 DAG 的 Dependencies，因此不影响拓扑排序与环检测
@@ -405,6 +409,8 @@ type NodeFlat struct {
 	ToolProfile string `json:"toolProfile,omitempty"`
 	// WriteScope 写节点声明的目录/路径前缀列表。
 	WriteScope []string `json:"writeScope,omitempty"`
+	// Skills 节点绑定的技能名列表。
+	Skills []string `json:"skills,omitempty"`
 	// InterruptedRuns 节点被崩溃或终止打断的次数。
 	InterruptedRuns int `json:"interruptedRuns,omitempty"`
 	// InterruptedAt 最近一次中断时刻。
@@ -432,6 +438,7 @@ func (n *DAGNode) ToFlat() NodeFlat {
 		OutcomeReason:   n.OutcomeReason,
 		ToolProfile:     string(n.ToolProfile),
 		WriteScope:      append([]string(nil), n.WriteScope...),
+		Skills:          append([]string(nil), n.Skills...),
 		InterruptedRuns: n.InterruptedRuns,
 		InterruptedAt:   n.InterruptedAt,
 		TotalAttempts:   n.TotalAttempts,

@@ -326,6 +326,10 @@ Wrap the final JSON strictly between <result> and </result> in this format:
 		if len(writeScope) == 0 && len(failedNode.WriteScope) > 0 {
 			writeScope = append([]string(nil), failedNode.WriteScope...)
 		}
+		skills := append([]string(nil), sn.Skills...)
+		if len(skills) == 0 && len(failedNode.Skills) > 0 {
+			skills = append([]string(nil), failedNode.Skills...)
+		}
 
 		nodes = append(nodes, &DAGNode{
 			ID:            sn.ID,
@@ -340,6 +344,7 @@ Wrap the final JSON strictly between <result> and </result> in this format:
 			Feedback:      sn.Feedback,
 			ToolProfile:   childProfile,
 			WriteScope:    writeScope,
+			Skills:        skills,
 		})
 	}
 

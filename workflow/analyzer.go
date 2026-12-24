@@ -220,6 +220,9 @@ Execution: (n1∥n2∥n3∥n4) → n5
   nodes run in parallel automatically; write nodes with disjoint writeScope prefixes also
   run in parallel, while overlapping or omitted writeScope runs serially to prevent
   concurrent file conflicts.
+- skills: [optional] up to 3 skill names chosen strictly from the Available Skills list
+  (when provided in the user prompt) whose specialized checks apply to this node. Omit
+  when no listed skill applies.
 
 ## Tool Profile (least privilege)
 
@@ -338,6 +341,8 @@ type dagNodeSpec struct {
 	ToolProfile string `json:"toolProfile"`
 	// WriteScope 写节点声明的相对目录/文件路径前缀列表（可选）。
 	WriteScope []string `json:"writeScope,omitempty"`
+	// Skills 节点绑定的技能名列表（可选，经目录白名单过滤，最多 3 个）。
+	Skills []string `json:"skills,omitempty"`
 }
 
 // dagSpec 是分析器输出的 DAG 规范（从 LLM JSON 解析）。
@@ -395,6 +400,10 @@ func (a *Analyzer) AnalyzePlan(ctx context.Context, requirement string, goalMode
 	task := fmt.Sprintf("Decompose the following requirement into a DAG of sub-tasks:\n\n%s", requirement)
 	if goalMode {
 		task += "\n\n" + goalModeAnalyzerHint
+	}
+	skillSection, allowedSkills := buildAnalyzerSkillCatalog(a.ec.SkillCatalog)
+	if skillSection != "" {
+		task += "\n\n" + skillSection
 	}
 
 	// GLM 的空响应退化通常不是单次抖动，而是持续数十秒到数分钟的窗口：
@@ -588,6 +597,12 @@ func (a *Analyzer) AnalyzePlan(ctx context.Context, requirement string, goalMode
 				return nil, errs.Wrapf(perr, "node %q has invalid toolProfile", sn.ID)
 			}
 
+			filteredSkills, droppedSkills := filterAllowedNodeSkills(sn.Skills, allowedSkills)
+			if len(droppedSkills) > 0 {
+				logger.Debugw("dropped unknown or excess skills from analyzer node",
+					"node_id", sn.ID, "dropped", droppedSkills)
+			}
+
 			nodes = append(nodes, &DAGNode{
 				ID:            sn.ID,
 				Name:          sn.Name,
@@ -601,6 +616,7 @@ func (a *Analyzer) AnalyzePlan(ctx context.Context, requirement string, goalMode
 				Feedback:      sn.Feedback,
 				ToolProfile:   profile,
 				WriteScope:    sn.WriteScope,
+				Skills:        filteredSkills,
 			})
 		}
 
@@ -1181,6 +1197,7 @@ func mapsToDagNodes(objs []map[string]any) []dagNodeSpec {
 			Feedback:     coalesceStringSlice(obj, "feedback"),
 			ToolProfile:  coalesceString(obj, "toolProfile"),
 			WriteScope:   coalesceStringSlice(obj, "writeScope"),
+			Skills:       coalesceStringSlice(obj, "skills"),
 		}
 		if v, ok := obj["review"].(bool); ok {
 			node.Review = v
@@ -1194,6 +1211,90 @@ func mapsToDagNodes(objs []map[string]any) []dagNodeSpec {
 		nodes = append(nodes, node)
 	}
 	return nodes
+}
+
+const (
+	maxAnalyzerSkillCatalogItems = 20
+	maxAnalyzerSkillDescRunes    = 160
+	maxAnalyzerSkillPlanRunes    = 120
+	maxNodeSkills                = 3
+)
+
+// buildAnalyzerSkillCatalog 将轻量技能摘要目录格式化为分析器用户消息的末尾段落，
+// 同时返回小写名 → 规范名的白名单映射。静态 analyzerSystemPrompt 不受影响。
+func buildAnalyzerSkillCatalog(fn func() []WorkflowSkillSummary) (string, map[string]string) {
+	if fn == nil {
+		return "", nil
+	}
+	raw := fn()
+	if len(raw) == 0 {
+		return "", nil
+	}
+
+	allowed := make(map[string]string, len(raw))
+	var sb strings.Builder
+	sb.WriteString("## Available Skills (optional)\n")
+	sb.WriteString("You may attach up to 3 skill names from this exact list to any node's \"skills\" array when relevant. Do NOT invent skill names outside this list.\n")
+
+	count := 0
+	for _, item := range raw {
+		name := strings.TrimSpace(item.Name)
+		if name == "" {
+			continue
+		}
+		key := strings.ToLower(name)
+		if _, dup := allowed[key]; dup {
+			continue
+		}
+		allowed[key] = name
+		count++
+		if count > maxAnalyzerSkillCatalogItems {
+			continue
+		}
+		desc := strings.ReplaceAll(strings.TrimSpace(sanitizeFeedback(item.Description).Cleaned), "\n", " ")
+		desc, _ = truncateRunesUTF8(desc, maxAnalyzerSkillDescRunes, "...")
+		fmt.Fprintf(&sb, "- %s: %s", name, desc)
+		if plan := strings.ReplaceAll(strings.TrimSpace(sanitizeFeedback(item.PlanningNotes).Cleaned), "\n", " "); plan != "" {
+			plan, _ = truncateRunesUTF8(plan, maxAnalyzerSkillPlanRunes, "...")
+			fmt.Fprintf(&sb, " (planning: %s)", plan)
+		}
+		sb.WriteByte('\n')
+	}
+	if len(allowed) == 0 {
+		return "", nil
+	}
+	return strings.TrimRight(sb.String(), "\n"), allowed
+}
+
+// filterAllowedNodeSkills 按白名单过滤去重分析器输出的技能名，最多保留 maxNodeSkills 个。
+// 未知/幻觉技能名静默剔除并在第二返回值上报，绝不因此导致整张 DAG 失败。
+func filterAllowedNodeSkills(requested []string, allowed map[string]string) (kept, dropped []string) {
+	if len(requested) == 0 {
+		return nil, nil
+	}
+	seen := make(map[string]struct{}, len(requested))
+	for _, raw := range requested {
+		name := strings.TrimSpace(raw)
+		if name == "" {
+			continue
+		}
+		key := strings.ToLower(name)
+		canonical, ok := allowed[key]
+		if !ok {
+			dropped = append(dropped, name)
+			continue
+		}
+		if _, dup := seen[canonical]; dup {
+			continue
+		}
+		if len(kept) >= maxNodeSkills {
+			dropped = append(dropped, canonical)
+			continue
+		}
+		seen[canonical] = struct{}{}
+		kept = append(kept, canonical)
+	}
+	return kept, dropped
 }
 
 // GenerateWorkflowID 生成工作流 ID。

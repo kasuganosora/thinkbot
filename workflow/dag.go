@@ -419,6 +419,9 @@ func (wf *Workflow) ReplaceNodeWithSubgraph(oldID string, sub []*DAGNode) error 
 		if len(rn.WriteScope) == 0 && len(old.WriteScope) > 0 {
 			rn.WriteScope = append([]string(nil), old.WriteScope...)
 		}
+		if len(rn.Skills) == 0 && len(old.Skills) > 0 {
+			rn.Skills = append([]string(nil), old.Skills...)
+		}
 
 		rn.Dependencies = make([]string, len(sn.Dependencies))
 		for j, dep := range sn.Dependencies {

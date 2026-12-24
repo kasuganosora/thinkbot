@@ -143,3 +143,37 @@ func assembleNodeTask(taskContext, reconcileNotice, originalTask string) string 
 	}
 	return taskContext + "\n\n" + reconcileNotice
 }
+
+const maxFinalAttemptNoticeRunes = 360
+
+// buildFinalAttemptNotice returns a concise English wrap-up notice (<= 360 runes)
+// when a node is executing on its last remaining attempt in GoalMode, review revision,
+// or retry budget. Returns "" on any normal initial attempt.
+func buildFinalAttemptNotice(wf *Workflow, node *DAGNode, maxIter, goalMaxIter int) string {
+	var reason string
+	switch {
+	case wf != nil && wf.GoalMode && goalMaxIter > 0 && wf.GoalIteration >= goalMaxIter:
+		reason = fmt.Sprintf("the final GoalMode loop (%d/%d)", wf.GoalIteration, goalMaxIter)
+	case node != nil && node.Review && maxIter > 0 && node.IterationCount > 0 && node.IterationCount+1 >= maxIter:
+		reason = fmt.Sprintf("the final review revision attempt (%d/%d)", node.IterationCount, maxIter)
+	case node != nil && node.MaxRetries > 0 && node.RetryCount > 0 && node.RetryCount >= node.MaxRetries:
+		reason = fmt.Sprintf("the final retry attempt (%d/%d)", node.RetryCount, node.MaxRetries)
+	default:
+		return ""
+	}
+	msg := fmt.Sprintf("[Final Attempt Notice] This is %s. Prioritize saving and verifying your working deliverables at the target paths and summarizing completed results cleanly; avoid discarding working files or starting a large rewrite.", reason)
+	out, _ := truncateRunesUTF8(msg, maxFinalAttemptNoticeRunes, "...")
+	return out
+}
+
+func joinPromptNotices(notices ...string) string {
+	var parts []string
+	for _, n := range notices {
+		if n != "" {
+			parts = append(parts, n)
+		}
+	}
+	return strings.Join(parts, "\n\n")
+}
+
+

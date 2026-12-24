@@ -2310,6 +2310,49 @@ func (s *BotService) StartBot(ctx context.Context, id string) error {
 		// 经 scope 自动排除 workflow/spawn/记忆工具，不会套娃。
 		ToolMgr:   toolMgr,
 		ToolBotID: id,
+		SkillCatalog: func() []workflow.WorkflowSkillSummary {
+			mgr, ok := s.RunningSkillManager(id)
+			if !ok || mgr == nil {
+				return nil
+			}
+			names := mgr.EnabledNames()
+			out := make([]workflow.WorkflowSkillSummary, 0, len(names))
+			for _, name := range names {
+				sk, exists := mgr.Get(name)
+				if !exists || sk == nil || !sk.Enabled {
+					continue
+				}
+				out = append(out, workflow.WorkflowSkillSummary{
+					Name:          sk.Name,
+					Description:   sk.Description,
+					PlanningNotes: sk.PlanningNotes(),
+				})
+			}
+			return out
+		},
+		SkillVerification: func(names []string) map[string]string {
+			if len(names) == 0 {
+				return nil
+			}
+			mgr, ok := s.RunningSkillManager(id)
+			if !ok || mgr == nil {
+				return nil
+			}
+			var checks map[string]string
+			for _, name := range names {
+				sk, exists := mgr.Get(name)
+				if !exists || sk == nil || !sk.Enabled {
+					continue
+				}
+				if v := sk.VerificationChecks(); v != "" {
+					if checks == nil {
+						checks = make(map[string]string)
+					}
+					checks[sk.Name] = v
+				}
+			}
+			return checks
+		},
 	})
 	if err := workflow.RegisterTools(toolMgr, wfMgr); err != nil {
 		s.logger.Warnw("failed to register workflow tools", "err", err)

@@ -18,6 +18,8 @@
 //     保持上下文干净，之后可再次 use_skill 重新加载（见 SkillManager.UnloadSkill）
 package skill
 
+import "strings"
+
 // ============================================================================
 // 委托执行分级（delegation）
 //
@@ -102,6 +104,117 @@ func (s *Skill) Level() string {
 		return SkillLevelHeavy
 	}
 	return SkillLevelLight
+}
+
+// Section 提取 SKILL.md 正文中指定二级标题（`## <heading>`，大小写不敏感）对应的段落正文，
+// 截至下一个二级或一级 ATX 标题前（保留内部 `###` 子标题，跳过围栏代码块中的伪标题）。
+// 未命中或 s 为 nil 时返回空串。
+func (s *Skill) Section(heading string) string {
+	if s == nil || s.Content == "" {
+		return ""
+	}
+	target := strings.ToLower(strings.TrimSpace(heading))
+	if target == "" {
+		return ""
+	}
+
+	normalized := strings.ReplaceAll(s.Content, "\r\n", "\n")
+	normalized = strings.ReplaceAll(normalized, "\r", "\n")
+	lines := strings.Split(normalized, "\n")
+
+	var (
+		inFence    bool
+		fenceChar  byte
+		fenceLen   int
+		collecting bool
+		collected  []string
+	)
+
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if isFenceToggle(trimmed, &inFence, &fenceChar, &fenceLen) {
+			if collecting {
+				collected = append(collected, line)
+			}
+			continue
+		}
+		if !inFence {
+			if level, title, ok := parseATXHeading(trimmed); ok {
+				if collecting {
+					if level <= 2 {
+						break
+					}
+				} else if level == 2 && strings.ToLower(title) == target {
+					collecting = true
+					continue
+				}
+			}
+		}
+		if collecting {
+			collected = append(collected, line)
+		}
+	}
+
+	if len(collected) == 0 {
+		return ""
+	}
+	return strings.TrimSpace(strings.Join(collected, "\n"))
+}
+
+// VerificationChecks 返回 SKILL.md 中的 `## Verification` 检查段落。
+func (s *Skill) VerificationChecks() string {
+	return s.Section("Verification")
+}
+
+// PlanningNotes 返回 SKILL.md 中的 `## Planning` 规划说明段落。
+func (s *Skill) PlanningNotes() string {
+	return s.Section("Planning")
+}
+
+func isFenceToggle(trimmed string, inFence *bool, fenceChar *byte, fenceLen *int) bool {
+	if len(trimmed) < 3 {
+		return false
+	}
+	ch := trimmed[0]
+	if ch != '`' && ch != '~' {
+		return false
+	}
+	n := 0
+	for n < len(trimmed) && trimmed[n] == ch {
+		n++
+	}
+	if n < 3 {
+		return false
+	}
+	if !*inFence {
+		*inFence = true
+		*fenceChar = ch
+		*fenceLen = n
+		return true
+	}
+	if ch == *fenceChar && n >= *fenceLen && strings.TrimSpace(trimmed[n:]) == "" {
+		*inFence = false
+		*fenceChar = 0
+		*fenceLen = 0
+		return true
+	}
+	return false
+}
+
+func parseATXHeading(trimmed string) (level int, title string, ok bool) {
+	for level < len(trimmed) && trimmed[level] == '#' {
+		level++
+	}
+	if level == 0 || level > 6 {
+		return 0, "", false
+	}
+	if level < len(trimmed) && trimmed[level] != ' ' && trimmed[level] != '\t' {
+		return 0, "", false
+	}
+	rest := strings.TrimSpace(trimmed[level:])
+	rest = strings.TrimRight(rest, "#")
+	rest = strings.TrimSpace(rest)
+	return level, rest, true
 }
 
 // SkillResources 描述 Skill 目录下的附加资源。
