@@ -12,6 +12,7 @@ import (
 	"github.com/kasuganosora/thinkbot/agent/core"
 	"github.com/kasuganosora/thinkbot/dao"
 	"github.com/kasuganosora/thinkbot/llm"
+	"github.com/kasuganosora/thinkbot/secret"
 )
 
 // ============================================================================
@@ -147,7 +148,7 @@ func BuildDeferredApproval(da *llm.ToolApprovalResult, msg core.Message) (*Defer
 		InputJSON:   inputJSON,
 		MessageJSON: string(msgJSON),
 		Decision:    string(da.Decision),
-		Reason:      da.Reason,
+		Reason:      secret.Default().Redact(da.Reason),
 		Status:      "pending",
 	}, nil
 }

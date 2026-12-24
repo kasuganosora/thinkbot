@@ -87,6 +87,7 @@ func (m *Manager) Resume(wfID string) error {
 	wf.Error = ""
 	wf.FinishedAt = nil
 	wf.Caveats = nil
+	wf.CriteriaVerdicts = nil
 	wf.ClearAnalyzeMessage()
 	// An explicit resume cancels a quota pause. The scheduler parks the
 	// workflow again if the next model call is still rate-limited.

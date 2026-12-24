@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/kasuganosora/thinkbot/agent/outbound"
+	"github.com/kasuganosora/thinkbot/internal/interaction"
 	"github.com/kasuganosora/thinkbot/subagent"
 )
 
@@ -225,3 +226,174 @@ func TestSteer_PreservesCompletedNodesReplansRemainingAndRollsBackOnInvalidPlan(
 		t.Fatalf("SteerNotes = %v, want note containing postgres", final.SteerNotes)
 	}
 }
+
+func TestSteer_ForceAbortWithoutPrematureFailedDelivery(t *testing.T) {
+	repo := NewRepository(nil, nil)
+	bus := &captureBus{}
+
+	replanProv := &staticStreamProvider{
+		text: `<result>{"nodes":[{"id":"n2_replanned","name":"replanned","task":"new work","dependencies":["n1"],"toolProfile":"readonly"}]}</result>`,
+	}
+	saMgr := subagent.NewSubAgentManager(replanProv, "mock-model")
+	defer saMgr.CloseAll()
+
+	ec := EngineConfig{ScheduleInterval: 5 * time.Millisecond, MaxParallel: 2}
+	analyzer := NewAnalyzer(saMgr, nil, ec, nil)
+	m := NewManager(repo, analyzer, nil, nil, ec, nil, bus)
+	defer m.Close()
+
+	var deliveredStatuses []WorkflowStatus
+	var delivMu sync.Mutex
+	m.SetOnWorkflowCompleted(func(wf *Workflow) {
+		delivMu.Lock()
+		deliveredStatuses = append(deliveredStatuses, wf.Status)
+		delivMu.Unlock()
+	})
+
+	wf := NewWorkflow("wf-force-steer", "force steer test", []*DAGNode{
+		{ID: "n1", Name: "done", Task: "step 1"},
+		{ID: "n2_slow", Name: "slow", Task: "step 2", Dependencies: []string{"n1"}},
+		{ID: "n3_down", Name: "down", Task: "step 3", Dependencies: []string{"n2_slow"}},
+	})
+	if err := wf.Compile(); err != nil {
+		t.Fatal(err)
+	}
+	n1, _ := wf.GetNode("n1")
+	n1.Status = NodeCompleted
+	n1.Result = "ok"
+	wf.Status = WorkflowPaused
+	if err := repo.Save(wf); err != nil {
+		t.Fatal(err)
+	}
+
+	inFlightStarted := make(chan struct{})
+	m.executor = &concurrencyTrackingExecutor{
+		onExecute: func(ctx context.Context, node *DAGNode) (string, error) {
+			if node.ID == "n2_slow" {
+				node.WrittenOps = map[string][]string{"pkg/a.go": {"write"}}
+				close(inFlightStarted)
+				<-ctx.Done()
+				return "", ctx.Err()
+			}
+			return "ran:" + node.ID, nil
+		},
+	}
+
+	if err := m.Resume(wf.ID); err != nil {
+		t.Fatalf("Resume: %v", err)
+	}
+	<-inFlightStarted
+
+	if _, err := m.Steer(context.Background(), wf.ID, SteerRequest{
+		Message: "abort slow node and do lightweight check",
+		Force:   true,
+	}); err != nil {
+		t.Fatalf("Steer(Force: true) failed: %v", err)
+	}
+
+	waitWorkflowStatus(t, repo, wf.ID, WorkflowCompleted)
+
+	// Ensure Force=true abort NEVER emitted EventWorkflowFailed or prematurely delivered WorkflowFailed!
+	bus.mu.Lock()
+	for _, ev := range bus.events {
+		if ev.Type == outbound.EventWorkflowFailed {
+			bus.mu.Unlock()
+			t.Fatalf("Steer(Force: true) must not emit EventWorkflowFailed while aborting in-flight node")
+		}
+	}
+	bus.mu.Unlock()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		delivMu.Lock()
+		n := len(deliveredStatuses)
+		delivMu.Unlock()
+		if n > 0 || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	delivMu.Lock()
+	defer delivMu.Unlock()
+	if len(deliveredStatuses) != 1 || deliveredStatuses[0] != WorkflowCompleted {
+		t.Fatalf("expected exactly 1 final completed delivery, got %v", deliveredStatuses)
+	}
+}
+
+func TestSteer_FromAwaitingInputSucceedsAndCancelsQuestion(t *testing.T) {
+	repo := NewRepository(nil, nil)
+	replanProv := &staticStreamProvider{
+		text: `<result>{"nodes":[{"id":"n1_new","name":"direct","task":"proceed with default","dependencies":[],"toolProfile":"readonly"}]}</result>`,
+	}
+	saMgr := subagent.NewSubAgentManager(replanProv, "mock-model")
+	defer saMgr.CloseAll()
+
+	ec := EngineConfig{ScheduleInterval: 5 * time.Millisecond}
+	analyzer := NewAnalyzer(saMgr, nil, ec, nil)
+	m := NewManager(repo, analyzer, nil, nil, ec, nil, nil)
+	m.executor = &mockExecutor{execResult: "done"}
+	defer m.Close()
+
+	qID := "wfi_steer_await_q1"
+	wf := NewWorkflow("wf-steer-await", "ambiguous deploy", []*DAGNode{{ID: "n1", Name: "ask"}})
+	if err := wf.Compile(); err != nil {
+		t.Fatal(err)
+	}
+	wf.Status = WorkflowAwaitingInput
+	wf.PendingInput = &WorkflowInputRequest{
+		QuestionID: qID,
+		NodeID:     "n1",
+		Question:   "Which cluster?",
+	}
+	if err := repo.Save(wf); err != nil {
+		t.Fatal(err)
+	}
+	m.registerPendingInput(context.Background(), wf)
+
+	res, err := m.Steer(context.Background(), wf.ID, SteerRequest{Message: "use staging cluster without asking"})
+	if err != nil {
+		t.Fatalf("Steer from awaiting_input failed: %v", err)
+	}
+	if res.NewNodes != 1 {
+		t.Fatalf("unexpected SteerResult: %+v", res)
+	}
+	if _, err := interaction.Default().Lookup(qID); err == nil {
+		t.Fatalf("expected pending interaction %s canceled after Steer", qID)
+	}
+	waitWorkflowStatus(t, repo, wf.ID, WorkflowCompleted)
+}
+
+func TestScheduler_ExternalContextCancelReturnsTerminated(t *testing.T) {
+	wf := NewWorkflow("wf-ext-cancel", "external cancel", []*DAGNode{
+		{ID: "n1", Name: "slow"},
+		{ID: "n2", Name: "next", Dependencies: []string{"n1"}},
+	})
+	if err := wf.Compile(); err != nil {
+		t.Fatal(err)
+	}
+
+	started := make(chan struct{})
+	exec := &concurrencyTrackingExecutor{
+		onExecute: func(ctx context.Context, _ *DAGNode) (string, error) {
+			close(started)
+			<-ctx.Done()
+			return "", ctx.Err()
+		},
+	}
+	s := NewScheduler(wf, exec, nil, SchedulerConfig{MaxParallel: 1},
+		EngineConfig{ScheduleInterval: 5 * time.Millisecond}, nil, nil, nil, nil, nil)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan WorkflowStatus, 1)
+	go func() {
+		done <- s.Run(ctx)
+	}()
+
+	<-started
+	cancel()
+	got := <-done
+	if got != WorkflowTerminated {
+		t.Fatalf("Scheduler.Run after external ctx cancel = %s, want terminated", got)
+	}
+}
+

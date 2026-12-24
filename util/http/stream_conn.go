@@ -129,11 +129,11 @@ func (r *Request) streamConnect(
 				WatchdogName: wd.Name(),
 			}
 		}
-		// 用户主动取消
-		if origCtx.Err() != nil {
-			log.Logger.Debugw(kind+" ended (user context canceled during connection)",
-				"url", reqURL)
-			return nil, context.Canceled
+		// 调用方上下文已取消或超时（保留 DeadlineExceeded 与 Canceled 的原始区分）
+		if ctxErr := origCtx.Err(); ctxErr != nil {
+			log.Logger.Debugw(kind+" ended (caller context done during connection)",
+				"url", reqURL, "err", ctxErr)
+			return nil, ctxErr
 		}
 		log.Logger.Warnw(kind+" connection failed",
 			"method", r.method, "url", reqURL, "err", err, "elapsed", time.Since(start))

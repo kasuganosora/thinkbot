@@ -115,9 +115,22 @@ func (s *gormStore) LoadPending(now time.Time) ([]Question, int, error) {
 	}
 	expiredCount := int(expRes.RowsAffected)
 
-	// 2. 加载仍未过期的 pending 问题，恢复到内存注册表。
+	// 2. 将上一进程遗留的回合内同步交互（KindChoice / KindSecret）置为 cancelled：
+	//    - KindChoice (user_choice) 的同步 Wait 协程已随旧进程消亡；
+	//    - KindSecret (secret_input) 严禁跨重启恢复，防止重启后用户的首条普通聊天消息被当作密钥静默吞入 Vault。
+	cancelRes := s.db.Model(&dao.InteractionQuestionModel{}).
+		Where("status = ? AND kind <> ?", string(StatusPending), string(KindWorkflowInput)).
+		Updates(map[string]any{
+			"status":     string(StatusCancelled),
+			"updated_at": now,
+		})
+	if cancelRes.Error != nil {
+		return nil, expiredCount, cancelRes.Error
+	}
+
+	// 3. 仅加载仍未过期的 KindWorkflowInput 问题，恢复到内存注册表。
 	var rows []dao.InteractionQuestionModel
-	if err := s.db.Where("status = ? AND expires_at > ?", string(StatusPending), now).
+	if err := s.db.Where("status = ? AND kind = ? AND expires_at > ?", string(StatusPending), string(KindWorkflowInput), now).
 		Order("created_at ASC").
 		Find(&rows).Error; err != nil {
 		return nil, expiredCount, err
@@ -134,8 +147,9 @@ func (s *gormStore) LoadPending(now time.Time) ([]Question, int, error) {
 		q.ChatID = row.ChatID
 		q.WorkflowID = row.WorkflowID
 		q.NodeID = row.NodeID
-		if row.Kind != "" {
-			q.Kind = Kind(row.Kind)
+		q.Kind = KindWorkflowInput
+		if q.RegisteredAt <= 0 && !row.CreatedAt.IsZero() {
+			q.RegisteredAt = row.CreatedAt.Unix()
 		}
 		q.Status = StatusPending
 		out = append(out, q)

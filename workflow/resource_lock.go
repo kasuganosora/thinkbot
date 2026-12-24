@@ -43,6 +43,22 @@ func normalizeWriteScopes(scopes []string) (global bool, prefixes []string) {
 		if p == "" || p == "." || p == "*" || p == ".." || strings.HasPrefix(p, "../") {
 			return true, nil
 		}
+		// 若路径段含 glob 通配符（如 "api/*.go" 或 "pkg/**/gen"），回退到最深无通配符父目录前缀，
+		// 避免把字面量 "api/*.go" 与 "api/foo.go" 误判为不重叠兄弟目录；顶层通配符退化为全局写锁。
+		if strings.ContainsAny(p, "*?[") {
+			segs := strings.Split(p, "/")
+			keep := 0
+			for _, seg := range segs {
+				if strings.ContainsAny(seg, "*?[") {
+					break
+				}
+				keep++
+			}
+			if keep == 0 {
+				return true, nil
+			}
+			p = strings.Join(segs[:keep], "/")
+		}
 		if _, dup := seen[p]; dup {
 			continue
 		}

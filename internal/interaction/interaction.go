@@ -262,6 +262,8 @@ func (a *Answer) validate(q *Question) error {
 // entry 是注册表中单个问题的完整状态。
 type entry struct {
 	question Question
+	// registeredAt 精确注册时刻（保留纳秒/单调时钟），避免 Unix 秒级截断导致短超时提前最多 1s 触发。
+	registeredAt time.Time
 	// done 应答/超时/取消时关闭，唤醒所有等待者（close 广播语义）。
 	done chan struct{}
 	// answer 终态为 answered 时的应答内容（在 done 关闭前写入）。
@@ -420,7 +422,11 @@ func (r *Registry) SetStore(s Store) (restored int, expired int, err error) {
 			}
 		}
 		q.Options = opts
-		r.entries[q.ID] = &entry{question: q, done: make(chan struct{})}
+		var regTime time.Time
+		if q.RegisteredAt > 0 {
+			regTime = time.Unix(q.RegisteredAt, 0)
+		}
+		r.entries[q.ID] = &entry{question: q, registeredAt: regTime, done: make(chan struct{})}
 		key := sessionKey(q.BotID, q.ChatID)
 		r.sessionQuestions[key] = append(r.sessionQuestions[key], q.ID)
 		restored++
@@ -451,6 +457,27 @@ func (r *Registry) OnResolved(fn func(Question, Answer)) func() {
 	}
 }
 
+func entryRegisteredTime(e *entry) time.Time {
+	if e == nil {
+		return time.Time{}
+	}
+	if !e.registeredAt.IsZero() && (e.question.RegisteredAt == 0 || e.registeredAt.Unix() == e.question.RegisteredAt) {
+		return e.registeredAt
+	}
+	if e.question.RegisteredAt > 0 {
+		return time.Unix(e.question.RegisteredAt, 0)
+	}
+	return e.registeredAt
+}
+
+func isEntryExpired(e *entry, now time.Time) bool {
+	if e == nil || e.question.TimeoutSecs <= 0 {
+		return false
+	}
+	regTime := entryRegisteredTime(e)
+	return !regTime.IsZero() && now.Sub(regTime) > time.Duration(e.question.TimeoutSecs)*time.Second
+}
+
 // RegisterQuestion 注册问题并返回注册后的快照（含规范化后的 TimeoutSecs
 // 与初始 Status）。ID 重复或字段非法返回错误。
 func (r *Registry) RegisterQuestion(q Question) (Question, error) {
@@ -461,7 +488,13 @@ func (r *Registry) RegisterQuestion(q Question) (Question, error) {
 		q.TimeoutSecs = DefaultTimeoutSecs
 	}
 	q.Status = StatusPending
-	q.RegisteredAt = time.Now().Unix()
+	now := time.Now()
+	regTime := now
+	if q.RegisteredAt <= 0 {
+		q.RegisteredAt = now.Unix()
+	} else {
+		regTime = time.Unix(q.RegisteredAt, 0)
+	}
 
 	var expiredSecrets []string
 	r.mu.Lock()
@@ -477,7 +510,7 @@ func (r *Registry) RegisterQuestion(q Question) (Question, error) {
 			if e == nil || e.question.Kind != KindSecret || e.question.Status != StatusPending {
 				continue
 			}
-			if time.Since(time.Unix(e.question.RegisteredAt, 0)) <= time.Duration(e.question.TimeoutSecs)*time.Second {
+			if !isEntryExpired(e, now) {
 				r.mu.Unlock()
 				return Question{}, ErrPendingSecret
 			}
@@ -498,7 +531,7 @@ func (r *Registry) RegisterQuestion(q Question) (Question, error) {
 		}
 	}
 	q.Options = opts
-	r.entries[q.ID] = &entry{question: q, done: make(chan struct{})}
+	r.entries[q.ID] = &entry{question: q, registeredAt: regTime, done: make(chan struct{})}
 	// 登记到会话索引：供 InterruptBySession 在用户插话时快速定位并中断本会话
 	// 所有 pending 问题。
 	key := sessionKey(q.BotID, q.ChatID)
@@ -568,7 +601,7 @@ func (r *Registry) TakeSecretReply(botID, chatID, text string) (name string, exp
 		if e == nil || e.question.Kind != KindSecret || e.question.Status != StatusPending || e.question.SecretForm {
 			continue
 		}
-		expired = e.question.TimeoutSecs > 0 && time.Since(time.Unix(e.question.RegisteredAt, 0)) > time.Duration(e.question.TimeoutSecs)*time.Second
+		expired = isEntryExpired(e, time.Now())
 		if expired {
 			e.question.Status = StatusTimeout
 		} else {
@@ -607,7 +640,7 @@ func (r *Registry) ClaimSecretForm(id, botID, chatID string, cancel bool) (Quest
 		r.mu.Unlock()
 		return Question{}, ErrAlreadyResolved
 	}
-	expired := e.question.TimeoutSecs > 0 && time.Since(time.Unix(e.question.RegisteredAt, 0)) > time.Duration(e.question.TimeoutSecs)*time.Second
+	expired := isEntryExpired(e, time.Now())
 	switch {
 	case cancel:
 		e.question.Status = StatusCancelled
@@ -670,6 +703,7 @@ func (r *Registry) CancelSecret(botID, chatID string) (string, bool) {
 // 供渠道在打日志 / 合并引用之前判断要不要先走密钥拦截。
 func (r *Registry) HasPendingSecret(botID, chatID string) bool {
 	key := sessionKey(botID, chatID)
+	now := time.Now()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for _, qid := range r.sessionQuestions[key] {
@@ -677,7 +711,7 @@ func (r *Registry) HasPendingSecret(botID, chatID string) bool {
 		if !ok || e.question.Kind != KindSecret || e.question.Status != StatusPending {
 			continue
 		}
-		if e.question.TimeoutSecs > 0 && time.Since(time.Unix(e.question.RegisteredAt, 0)) > time.Duration(e.question.TimeoutSecs)*time.Second {
+		if isEntryExpired(e, now) {
 			continue
 		}
 		return true
@@ -686,12 +720,24 @@ func (r *Registry) HasPendingSecret(botID, chatID string) bool {
 }
 
 // Lookup 返回问题的只读快照（不存在返回 ErrQuestionNotFound）。
+// 对无活跃 Wait 协程守护的异步问题（如 KindWorkflowInput）执行惰性过期检查。
 func (r *Registry) Lookup(questionID string) (Question, error) {
+	var expiredStore Store
+	var expiredKind Kind
 	r.mu.Lock()
 	e, ok := r.entries[questionID]
 	if !ok {
 		r.mu.Unlock()
 		return Question{}, fmt.Errorf("%w: %s", ErrQuestionNotFound, questionID)
+	}
+	if e.question.Status == StatusPending && isEntryExpired(e, time.Now()) {
+		e.question.Status = StatusTimeout
+		if key := sessionKey(e.question.BotID, e.question.ChatID); key != "" {
+			r.removeSessionQuestionLocked(key, questionID)
+		}
+		close(e.done)
+		expiredStore = r.store
+		expiredKind = e.question.Kind
 	}
 	// 必须在锁内拷贝 Status 与 Options：Resolve/finalize 会写 Status，
 	// 解锁后再读 e.question 会与并发 Resolve 形成 data race。
@@ -699,6 +745,9 @@ func (r *Registry) Lookup(questionID string) (Question, error) {
 	opts := make([]Option, len(snap.Options))
 	copy(opts, snap.Options)
 	r.mu.Unlock()
+	if expiredStore != nil {
+		_, _ = expiredStore.ResolveQuestion(questionID, expiredKind, StatusTimeout, nil)
+	}
 	snap.Options = opts
 	return snap, nil
 }
@@ -727,6 +776,9 @@ func (r *Registry) resolveWithOwner(questionID, chatID string, ans Answer) error
 	snap, storedAns, store, hooks, err := r.applyLocked(questionID, ans, chatID)
 	r.mu.Unlock()
 	if err != nil {
+		if errors.Is(err, ErrTimeout) && store != nil {
+			_, _ = store.ResolveQuestion(questionID, snap.Kind, StatusTimeout, nil)
+		}
 		return err
 	}
 	if store != nil {
@@ -761,6 +813,14 @@ func (r *Registry) applyLocked(questionID string, ans Answer, chatID string) (Qu
 	}
 	if e.question.Status != StatusPending {
 		return Question{}, Answer{}, nil, nil, fmt.Errorf("%w: 当前状态 %s", ErrAlreadyResolved, e.question.Status)
+	}
+	if isEntryExpired(e, time.Now()) {
+		e.question.Status = StatusTimeout
+		if key := sessionKey(e.question.BotID, e.question.ChatID); key != "" {
+			r.removeSessionQuestionLocked(key, questionID)
+		}
+		close(e.done)
+		return e.question, Answer{}, r.store, nil, ErrTimeout
 	}
 	if err := ans.validate(&e.question); err != nil {
 		return Question{}, Answer{}, nil, nil, err
@@ -828,6 +888,14 @@ func (r *Registry) Wait(ctx context.Context, questionID string) (Question, Answe
 		return Question{}, Answer{}, fmt.Errorf("%w: %s", ErrQuestionNotFound, questionID)
 	}
 	budget := time.Duration(e.question.TimeoutSecs) * time.Second
+	if regTime := entryRegisteredTime(e); budget > 0 && !regTime.IsZero() {
+		elapsed := time.Since(regTime)
+		if elapsed >= budget {
+			budget = time.Millisecond
+		} else {
+			budget -= elapsed
+		}
+	}
 	r.mu.Unlock()
 
 	if budget > 0 {

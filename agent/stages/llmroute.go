@@ -2301,6 +2301,10 @@ func (s *LLMStage) ResumeDeferredApproval(ctx context.Context, approvalID, decis
 		return fmt.Errorf("%w: %s (status=%s)", ErrApprovalNotPending, approvalID, rec.Status)
 	}
 
+	if s.config.ResumeDispatch == nil {
+		return fmt.Errorf("hitl: no resume dispatch configured for approval %s", approvalID)
+	}
+
 	// 计算规范化入参哈希并反序列化原始消息：若持久化记录损坏，先失败不提前改库状态。
 	inputHash, err := llm.CanonicalInputJSONHash(rec.InputJSON)
 	if err != nil {
@@ -2340,9 +2344,6 @@ func (s *LLMStage) ResumeDeferredApproval(ctx context.Context, approvalID, decis
 		})
 	}
 
-	if s.config.ResumeDispatch == nil {
-		return fmt.Errorf("hitl: no resume dispatch configured for approval %s", approvalID)
-	}
 	if _, err := s.config.ResumeDispatch(rctx, msg); err != nil {
 		return fmt.Errorf("hitl: resume dispatch failed: %w", err)
 	}
@@ -2371,7 +2372,10 @@ func appendStepText(dst, next string) string {
 // 注意：stream channel 只能消费一次，因此这里手动组装 GenerateResult，
 // 而不是调用 StreamResult.ToResult()（后者会再次 range 已关闭的 channel）。
 func (s *LLMStage) processStream(ctx context.Context, env *core.Envelope, cfg *llm.OrchestrateConfig, logger *zap.SugaredLogger) (*llm.GenerateResult, error) {
-	streamResult, err := llm.OrchestrateStream(ctx, s.provider, cfg)
+	streamCtx, streamCancel := context.WithCancel(ctx)
+	defer streamCancel()
+
+	streamResult, err := llm.OrchestrateStream(streamCtx, s.provider, cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -2439,7 +2443,7 @@ func (s *LLMStage) processStream(ctx context.Context, env *core.Envelope, cfg *l
 				}
 				// 重复退化检测：在发布到前端之前先检查增量是否导致 collapse
 				if text != "" && !repGuard.Feed(text) {
-					// 检测到重复退化：截断已累积文本，停止消费流。
+					// 检测到重复退化：截断已累积文本，取消上游流并等待收尾以安全读取 Steps/Messages。
 					// 扣住的尾部属于被截断的退化区，直接丢弃，不再放行。
 					rcFilter = ReplyControlStreamFilter{}
 					ocFilter = NewOutputCleanStreamFilter(ocFilter.replyTags)
@@ -2449,6 +2453,9 @@ func (s *LLMStage) processStream(ctx context.Context, env *core.Envelope, cfg *l
 						"cut_index", repGuard.CutIndex(),
 						"original_len", len(result.Text)+len(text),
 						"truncated_len", len(result.Text))
+					streamCancel()
+					for range streamResult.Stream {
+					}
 					goto streamDone
 				}
 				if text != "" {
@@ -2459,9 +2466,11 @@ func (s *LLMStage) processStream(ctx context.Context, env *core.Envelope, cfg *l
 			case *llm.StreamToolCallPart:
 				needStepSep = true
 				result.ToolCalls = append(result.ToolCalls, llm.ToolCall{
-					ToolCallID: p.ToolCallID,
-					ToolName:   p.ToolName,
-					Input:      p.Input,
+					ToolCallID:     p.ToolCallID,
+					ToolName:       p.ToolName,
+					Input:          p.Input,
+					RawArguments:   p.RawArguments,
+					ArgsParseError: p.ArgsParseError,
 				})
 				flushText()
 				publisher.PublishToolCall(ctx, traceID, botID, p.ToolCallID, p.ToolName, p.Input)
@@ -2505,6 +2514,7 @@ func (s *LLMStage) processStream(ctx context.Context, env *core.Envelope, cfg *l
 				result.RawFinishReason = p.RawFinishReason
 				result.Usage = p.TotalUsage
 			case *llm.ErrorPart:
+				streamCancel()
 				return nil, p.Error
 			}
 		}

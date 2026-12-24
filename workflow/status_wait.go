@@ -114,7 +114,8 @@ func pausedOrWaitingHint(status WorkflowStatus) (string, bool) {
 			"and when it later finishes its result will be delivered back to this conversation automatically.", true
 	case WorkflowAwaitingInput:
 		return "The task is suspended awaiting user input (see pendingInput). Do NOT call task again (that would start a NEW task). " +
-			"Relay the pending question and options to the user; once they reply, the workflow will automatically resume and deliver the final result.", true
+			"Relay the pending question and options to the user; if they answer via an interactive card it resumes automatically, " +
+			"and if they reply in chat text, submit their reply via task_control with action=\"answer\" (using message and/or selectedIds).", true
 	default:
 		return "", false
 	}

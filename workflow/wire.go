@@ -299,6 +299,9 @@ func Setup(cfg WireConfig) (*Manager, *subagent.SubAgentManager) {
 
 	// 5. 工作流管理器
 	manager := NewManager(repo, analyzer, executor, tp, ec, cfg.Logger, cfg.EventBus)
+	if cfg.ToolBotID != "" {
+		manager.SetBotID(cfg.ToolBotID)
+	}
 
 	return manager, saMgr
 }

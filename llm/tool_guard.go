@@ -262,14 +262,14 @@ func (g *toolGuard) precheck(tc ToolCall, seen map[string]int) string {
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	if g.exempt[guardToolKey(tc.ToolName)] {
+		return ""
+	}
 	if g.blocked[tc.ToolName] {
 		g.blockedCalls++
 		return fmt.Sprintf("[tool guard] %s is disabled for the rest of this turn: it failed %d times in a row. "+
 			"Do not call it again now. Change approach (a different tool or method, or fix the root cause you saw in the errors), "+
 			"or tell the user what is failing and ask how to proceed.", tc.ToolName, g.failures[tc.ToolName])
-	}
-	if g.exempt[guardToolKey(tc.ToolName)] {
-		return ""
 	}
 	sig := guardCallSignature(tc)
 	n := seen[sig]
@@ -295,6 +295,9 @@ func (g *toolGuard) recordParseError(toolName string) string {
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	if g.exempt[guardToolKey(toolName)] {
+		return ""
+	}
 	g.parseErrors[toolName]++
 	g.failures[toolName]++
 	maxPE := g.cfg.MaxParseErrors

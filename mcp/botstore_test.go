@@ -223,3 +223,32 @@ func TestBotStore_PermissionsAndTighten(t *testing.T) {
 		t.Errorf("symlink target mode changed to %04o (err=%v), want 0644 untouched", info.Mode().Perm(), err)
 	}
 }
+
+func TestBotStore_RejectsPathTraversal(t *testing.T) {
+	dir := t.TempDir()
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(dir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(cwd) })
+
+	badIDs := []string{"", ".", "..", "../escape", "foo/bar", `foo\bar`, "bot\x00id"}
+	for _, bad := range badIDs {
+		if err := SaveBotServers(bad, []BotServerEntry{{Name: "srv", Type: "stdio", Command: "echo"}}); err == nil {
+			t.Errorf("SaveBotServers(%q) unexpectedly succeeded", bad)
+		}
+		if _, err := LoadBotServers(bad); err == nil {
+			t.Errorf("LoadBotServers(%q) unexpectedly succeeded", bad)
+		}
+		if err := TightenBotPermissions(bad); err == nil {
+			t.Errorf("TightenBotPermissions(%q) unexpectedly succeeded", bad)
+		}
+	}
+	if _, err := os.Stat(dir + "/escape"); !os.IsNotExist(err) {
+		t.Fatalf("expected no escaped directory outside data/mcp, stat err=%v", err)
+	}
+}
+

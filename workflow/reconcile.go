@@ -37,6 +37,31 @@ func mergeWrittenOps(dst, delta map[string][]string) map[string][]string {
 	return dst
 }
 
+// mergeUniqueWrittenOps merges delta into dst while deduplicating operation names per path.
+func mergeUniqueWrittenOps(dst, delta map[string][]string) map[string][]string {
+	if len(delta) == 0 {
+		return dst
+	}
+	if dst == nil {
+		dst = make(map[string][]string, len(delta))
+	}
+	for p, ops := range delta {
+		existing := dst[p]
+		seen := make(map[string]struct{}, len(existing)+len(ops))
+		for _, op := range existing {
+			seen[op] = struct{}{}
+		}
+		for _, op := range ops {
+			if _, ok := seen[op]; !ok {
+				seen[op] = struct{}{}
+				existing = append(existing, op)
+			}
+		}
+		dst[p] = existing
+	}
+	return dst
+}
+
 // markInterrupted records that node n was cut off after starting execution.
 // Must be called BEFORE resetUnfinishedNodes or crash recovery clears StartedAt.
 func markInterrupted(n *DAGNode, now time.Time) {

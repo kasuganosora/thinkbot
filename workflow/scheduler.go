@@ -80,11 +80,12 @@ type Scheduler struct {
 	// healCache 按 nodeID 缓存诊断结论与细化次数，避免同一节点被反复诊断/无限细化。
 	healCache sync.Map // nodeID -> healCacheEntry
 
-	mu            sync.Mutex     // 保护 wf.Nodes、inFlight 与 resources 状态读写
-	inFlight      int            // 当前在途节点数（与 resources 同受 mu 保护，原子分配槽位）
-	resources     resourceLedger // 共享工作区读写锁账本（零值可用，受 mu 保护）
-	slotFreed     chan struct{}  // 节点结束释放槽位/资源锁后立即唤醒主循环（缓冲 1）
-	pauseCh       chan struct{}  // 优雅暂停信号（close to broadcast，不取消在途节点 ctx）
+	mu            sync.Mutex          // 保护 wf.Nodes、inFlight、inFlightIDs 与 resources 状态读写
+	inFlight      int                 // 当前在途节点数（与 resources 同受 mu 保护，原子分配槽位）
+	inFlightIDs   map[string]struct{} // 当前已派发尚未 releaseSlot 的节点集合（防重复派发）
+	resources     resourceLedger      // 共享工作区读写锁账本（零值可用，受 mu 保护）
+	slotFreed     chan struct{}       // 节点结束释放槽位/资源锁后立即唤醒主循环（缓冲 1）
+	pauseCh       chan struct{}       // 优雅暂停信号（close to broadcast，不取消在途节点 ctx）
 	paused        bool
 	awaitCh       chan struct{} // 节点触发 ask_user_input 挂起信号（close to broadcast）
 	awaitingInput bool
@@ -143,6 +144,7 @@ func NewScheduler(wf *Workflow, executor NodeExecutor, repo *Repository, cfg Sch
 		emitter:       emitter,
 		metrics:       metrics,
 		analyzer:      analyzer,
+		inFlightIDs:   make(map[string]struct{}),
 		slotFreed:     make(chan struct{}, 1),
 		pauseCh:       make(chan struct{}),
 		awaitCh:       make(chan struct{}),
@@ -318,6 +320,10 @@ done:
 	if quotaBroken && finalStatus != WorkflowInterrupted {
 		s.wf.Caveats = computeWorkflowCaveats(s.wf)
 	}
+	if finalStatus != WorkflowAwaitingInput {
+		s.wf.PendingInput = nil
+		s.wf.PendingInputQueue = nil
+	}
 	if finalStatus.IsTerminal() {
 		finishedAt := time.Now()
 		s.wf.FinishedAt = &finishedAt
@@ -336,9 +342,9 @@ done:
 // dispatchReadyLocked 在持有 s.mu 的前提下原子选取可并发执行的就绪节点。
 //
 // 不变量：
-//   - 同时满足 inFlight < maxParallel 与资源锁不冲突时，才分配槽位、登记资源锁并置 NodeReady；
+//   - 同时满足 inFlight < maxParallel、未在途且资源锁不冲突时，才分配槽位、登记资源锁并置 NodeReady；
 //   - 未选中的节点保持 NodePending；
-//   - 若有写节点因在途读锁等待，禁止排在其后的新读节点插队启动（防止写节点饥饿）。
+//   - 若已有写节点被在途锁阻塞，或本轮遍历中写节点因读锁等待，禁止新读节点插队启动（防止写节点饥饿）。
 func (s *Scheduler) dispatchReadyLocked() []*DAGNode {
 	maxParallel := s.maxParallel
 	if maxParallel <= 0 {
@@ -351,13 +357,31 @@ func (s *Scheduler) dispatchReadyLocked() []*DAGNode {
 	if len(ready) == 0 {
 		return nil
 	}
+	if s.inFlightIDs == nil {
+		s.inFlightIDs = make(map[string]struct{})
+	}
 	serialize := !s.ec.DisableWriteSerialization
 	dispatched := make([]*DAGNode, 0, len(ready))
 	writerWaiting := false
+	if serialize && s.resources.activeCount() > 0 {
+		for _, node := range ready {
+			if _, active := s.inFlightIDs[node.ID]; active {
+				continue
+			}
+			claim := classifyNodeResources(node)
+			if claim.isWrite && !s.resources.canAcquire(node.ID, claim) {
+				writerWaiting = true
+				break
+			}
+		}
+	}
 
 	for _, node := range ready {
 		if s.inFlight >= maxParallel {
 			break
+		}
+		if _, active := s.inFlightIDs[node.ID]; active {
+			continue
 		}
 		if serialize {
 			claim := classifyNodeResources(node)
@@ -373,6 +397,7 @@ func (s *Scheduler) dispatchReadyLocked() []*DAGNode {
 			s.resources.acquire(node.ID, claim)
 		}
 		node.Status = NodeReady
+		s.inFlightIDs[node.ID] = struct{}{}
 		s.inFlight++
 		dispatched = append(dispatched, node)
 	}
@@ -383,6 +408,7 @@ func (s *Scheduler) dispatchReadyLocked() []*DAGNode {
 func (s *Scheduler) releaseSlot(nodeID string) {
 	s.mu.Lock()
 	s.resources.release(nodeID)
+	delete(s.inFlightIDs, nodeID)
 	if s.inFlight > 0 {
 		s.inFlight--
 	}
@@ -421,14 +447,13 @@ func (s *Scheduler) runNode(ctx context.Context, node *DAGNode) {
 		s.detectAndReportWriteConflicts(ctx, node)
 	}()
 
-	if s.isTerminated() || ctx.Err() != nil {
+	if s.isStoppedOrAborted() || ctx.Err() != nil {
 		return
 	}
 
 	s.mu.Lock()
-	// 再次检查终止状态，防止 handleTerminate 在 isTerminated() 检查
-	// 和加锁之间的窗口期已将节点设为 NodeSkipped。
-	if s.terminated {
+	// 再次检查终止或强制重规划中断状态，防止窗口期内已被接管。
+	if s.terminated || s.abortForSteer {
 		s.mu.Unlock()
 		return
 	}
@@ -460,10 +485,11 @@ func (s *Scheduler) runNode(ctx context.Context, node *DAGNode) {
 	var result string
 	var lastErr error
 
-	// 目标模式闭环：若本节点被上一轮 review 打回了修复意见（LoopFeedback），
-	// 则带反馈重新执行；否则走普通执行。读取后立即清空，避免影响后续重试。
+	// 目标模式闭环或 reviewLoop 提问恢复：若本节点携带修复意见（LoopFeedback），
+	// 则带反馈重新执行；保留已有的 node.Result（GoalMode 回退已清空 Result=""，而审查期挂起恢复保留原产出）。
 	s.mu.Lock()
 	loopFb := node.LoopFeedback
+	prevRes := node.Result
 	node.LoopFeedback = ""
 	s.mu.Unlock()
 
@@ -472,6 +498,9 @@ func (s *Scheduler) runNode(ctx context.Context, node *DAGNode) {
 		// 配额耗尽（429/403 + 额度用尽特征）在窗口重置前重试必然失败且会加重限流，
 		// 立即放弃，交予断路器统一处理；其它错误按默认指数退避重试。
 		ShouldRetry: func(attempt int, err error) bool {
+			if s.isStoppedOrAborted() {
+				return false
+			}
 			// 确定性失败（额度耗尽 / GLM 1214 上下文超长 / subagent 硬上限被强杀 /
 			// 主 Agent 墙钟硬上限）重试必然再次失败，立即放弃交由上层按失败收尾，
 			// 避免 3×30m=90min 雪崩把工作流卡在 running。
@@ -515,8 +544,8 @@ func (s *Scheduler) runNode(ctx context.Context, node *DAGNode) {
 			))
 		},
 	}, func(ctx context.Context) error {
-		if s.isTerminated() {
-			return errs.New("workflow terminated")
+		if s.isStoppedOrAborted() {
+			return errs.New("workflow stopped")
 		}
 		// 在锁内校验跨 Resume 累计尝试硬上限并读取上游结果、原始任务、中断标记与历史写入，
 		// 避免无锁原地修改 node.Task 与并发 persist()/cloneWorkflow 发生 data race，
@@ -561,8 +590,7 @@ func (s *Scheduler) runNode(ctx context.Context, node *DAGNode) {
 		var execResult string
 		var err error
 		if loopFb != "" {
-			// 目标模式闭环：带上一轮审查意见重跑（prevResult 传空，意见即修复依据）
-			execResult, err = s.executor.ExecuteWithFeedback(nodeExecCtx, execNode, "", loopFb)
+			execResult, err = s.executor.ExecuteWithFeedback(nodeExecCtx, execNode, prevRes, loopFb)
 		} else {
 			execResult, err = s.executor.Execute(nodeExecCtx, execNode)
 		}
@@ -573,7 +601,7 @@ func (s *Scheduler) runNode(ctx context.Context, node *DAGNode) {
 		// 最优先检查上下文陷阱：ask_user_input 主动取消子 ctx 使 DelegateStream 退出，
 		// 绝不能将其当作节点失败或触发重试。
 		if trapReq := trap.Request(); trapReq != nil {
-			s.suspendNodeForInput(node, trapReq, loopFb)
+			s.suspendNodeForInput(node, trapReq, loopFb, true)
 			return errAwaitingUserInput
 		}
 		if err != nil {
@@ -592,8 +620,10 @@ func (s *Scheduler) runNode(ctx context.Context, node *DAGNode) {
 		if errors.Is(lastErr, errAwaitingUserInput) {
 			return
 		}
-		// 如果执行期间被 terminate，handleTerminate 已设 NodeSkipped，不覆盖
-		if s.isTerminated() {
+		// 如果执行期间被 terminate 或 Force=true 的 Steer 打断：
+		//   - terminate: handleTerminate 已设 NodeSkipped，不覆盖；
+		//   - abortForSteer: 保持 NodeRunning 交由 Run 收尾统一 markInterrupted 并退回 NodePending，绝不设 NodeFailed 或级联跳过。
+		if s.isStoppedOrAborted() {
 			return
 		}
 		// 上游配额耗尽：熔断整条工作流，节点退回 pending 等待恢复，不级联跳过、
@@ -664,7 +694,7 @@ func (s *Scheduler) runNode(ctx context.Context, node *DAGNode) {
 			if errors.Is(err, errGoalFeedback) || errors.Is(err, errAwaitingUserInput) {
 				return
 			}
-			if s.isTerminated() {
+			if s.isStoppedOrAborted() {
 				return
 			}
 			// 上游配额耗尽：熔断整条工作流（审查失败同样不算节点真正执行过）。
@@ -699,8 +729,8 @@ func (s *Scheduler) runNode(ctx context.Context, node *DAGNode) {
 		result = finalResult
 	}
 
-	// 成功完成（如果在此期间被 terminate，不覆盖已设置的 NodeSkipped）
-	if s.isTerminated() {
+	// 成功完成（如果在此期间被 terminate 或强制重规划中断，不覆盖状态）
+	if s.isStoppedOrAborted() {
 		return
 	}
 	span.SetAttributes(
@@ -841,7 +871,7 @@ const reviewInfraRetryBaseDelay = 2 * time.Second
 func (s *Scheduler) reviewWithInfraRetry(ctx context.Context, node *DAGNode, product string, iteration int) (*ReviewResult, error) {
 	var lastErr error
 	for attempt := 1; attempt <= reviewInfraMaxAttempts; attempt++ {
-		if s.isTerminated() {
+		if s.isStoppedOrAborted() {
 			return nil, errs.New("terminated during review")
 		}
 
@@ -865,7 +895,7 @@ func (s *Scheduler) reviewWithInfraRetry(ctx context.Context, node *DAGNode, pro
 			return nil, err
 		}
 		// 上层 ctx 已结束（终止或整体超时）：继续重试没有意义。
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || s.isStoppedOrAborted() {
 			return nil, err
 		}
 		// 已是最后一次尝试：不再等待，直接上抛。
@@ -924,13 +954,13 @@ func (s *Scheduler) reviewLoop(ctx context.Context, node *DAGNode, initialResult
 	consecutiveSimilar := 0
 
 	for iter := 0; iter < maxIter; iter++ {
-		if s.isTerminated() {
+		if s.isStoppedOrAborted() {
 			return result, errs.New("terminated during review")
 		}
 
 		// 设置 Review 状态
 		s.mu.Lock()
-		if s.terminated {
+		if s.terminated || s.abortForSteer {
 			s.mu.Unlock()
 			return result, errs.New("terminated during review")
 		}
@@ -1009,8 +1039,8 @@ func (s *Scheduler) reviewLoop(ctx context.Context, node *DAGNode, initialResult
 
 			if reviewResult.Passed && val.OnlyCitationOrCoverageGap() {
 				for attempt := 1; attempt <= maxCriteriaCorrectionRetries; attempt++ {
-					if s.isTerminated() {
-						return result, errs.New("terminated during criteria correction")
+					if s.isStoppedOrAborted() {
+						return result, errs.New("stopped during criteria correction")
 					}
 					s.logger.Warnw("review criteria coverage/evidence gap, requesting lightweight correction",
 						"node_id", node.ID, "attempt", attempt,
@@ -1142,7 +1172,7 @@ func (s *Scheduler) reviewLoop(ctx context.Context, node *DAGNode, initialResult
 
 		if consecutiveSimilar >= 2 {
 			s.mu.Lock()
-			if s.terminated {
+			if s.terminated || s.abortForSteer {
 				s.mu.Unlock()
 				return result, errs.New("terminated during review")
 			}
@@ -1159,8 +1189,8 @@ func (s *Scheduler) reviewLoop(ctx context.Context, node *DAGNode, initialResult
 				if feedback == "" {
 					feedback = "(review stalled with repeated feedback)"
 				}
-				if s.isTerminated() {
-					return result, errs.New("terminated during goal feedback")
+				if s.isStoppedOrAborted() {
+					return result, errs.New("stopped during goal feedback")
 				}
 				if err := s.goalFeedbackReset(ctx, node, feedback); err != nil {
 					return result, err
@@ -1173,7 +1203,7 @@ func (s *Scheduler) reviewLoop(ctx context.Context, node *DAGNode, initialResult
 		}
 
 		s.mu.Lock()
-		if s.terminated {
+		if s.terminated || s.abortForSteer {
 			s.mu.Unlock()
 			return result, errs.New("terminated during review")
 		}
@@ -1217,7 +1247,7 @@ func (s *Scheduler) reviewLoop(ctx context.Context, node *DAGNode, initialResult
 			s.syncExecNodeWrites(node, execNode)
 		}
 		if trapReq := trap.Request(); trapReq != nil {
-			s.suspendNodeForInput(node, trapReq, execFeedback)
+			s.suspendNodeForInput(node, trapReq, execFeedback, false)
 			return result, errAwaitingUserInput
 		}
 		if execErr != nil {
@@ -1238,8 +1268,8 @@ func (s *Scheduler) reviewLoop(ctx context.Context, node *DAGNode, initialResult
 		if feedback == "" {
 			feedback = "(review failed, no detailed feedback)"
 		}
-		if s.isTerminated() {
-			return result, errs.New("terminated during goal feedback")
+		if s.isStoppedOrAborted() {
+			return result, errs.New("stopped during goal feedback")
 		}
 		if err := s.goalFeedbackReset(ctx, node, feedback); err != nil {
 			return result, err
@@ -1292,6 +1322,9 @@ func (s *Scheduler) goalCanIterate() bool {
 func (s *Scheduler) goalFeedbackReset(ctx context.Context, node *DAGNode, feedback string) error {
 	s.mu.Lock()
 	s.wf.GoalIteration++
+	s.wf.CriteriaVerdicts = nil
+	goalRound := s.wf.GoalIteration
+	loopBack := append([]string(nil), node.Feedback...)
 
 	// 重置 review 节点自身
 	node.Status = NodePending
@@ -1330,12 +1363,12 @@ func (s *Scheduler) goalFeedbackReset(ctx context.Context, node *DAGNode, feedba
 	s.emitNodeEvent(ctx, outbound.EventWorkflowNodeReviewing, map[string]any{
 		"node_id":      node.ID,
 		"goal_mode":    true,
-		"goal_round":   s.wf.GoalIteration,
-		"loop_back_to": node.Feedback,
+		"goal_round":   goalRound,
+		"loop_back_to": loopBack,
 		"feedback":     strutil.Truncate(feedback, 300),
 	})
 	s.logger.Infow("goal-mode feedback loop",
-		"node_id", node.ID, "goal_round", s.wf.GoalIteration, "loop_back_to", node.Feedback)
+		"node_id", node.ID, "goal_round", goalRound, "loop_back_to", loopBack)
 	return nil
 }
 
@@ -1381,6 +1414,8 @@ func (s *Scheduler) markTerminatedLocked() {
 	if s.wf.Status == WorkflowTerminated && s.wf.Error == "" {
 		s.wf.Error = "workflow terminated"
 	}
+	s.wf.PendingInput = nil
+	s.wf.PendingInputQueue = nil
 	if s.wf.FinishedAt == nil {
 		now := time.Now()
 		s.wf.FinishedAt = &now
@@ -1410,7 +1445,8 @@ func (s *Scheduler) RequestRetry(nodeID string) error {
 		return errs.Newf("node %q is in status %s, only failed/skipped nodes can be retried", nodeID, node.Status)
 	}
 
-	// 重置节点状态（显式单节点 ActionRetry 同时归零跨 Resume 累计尝试额度）
+	// 重置节点状态（显式单节点 ActionRetry 同时归零跨 Resume 累计尝试额度与旧验收裁决）
+	s.wf.CriteriaVerdicts = nil
 	node.Status = NodePending
 	node.Error = ""
 	node.Result = ""
@@ -1503,9 +1539,25 @@ func (s *Scheduler) isTerminated() bool {
 	return s.terminated
 }
 
+func (s *Scheduler) isStoppedOrAborted() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.terminated || s.abortForSteer
+}
+
 func (s *Scheduler) handleTerminate() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if !s.terminated {
+		s.terminated = true
+		if s.terminate != nil {
+			close(s.terminate)
+		}
+	}
+	if s.wf != nil {
+		s.wf.PendingInput = nil
+		s.wf.PendingInputQueue = nil
+	}
 	for _, n := range s.wf.Nodes {
 		if !n.Status.IsTerminal() {
 			n.Status = NodeSkipped
@@ -1683,23 +1735,28 @@ func (s *Scheduler) computeFinalStatus() WorkflowStatus {
 	return WorkflowFailed
 }
 
-// isGoalSinkReviewNodeLocked 判断当前节点是否为 GoalMode 下携带需求级验收清单的汇聚终审节点
-// （无任何下游依赖节点，即 reverseAdj[node.ID] 为空）。调用方须持 s.mu。
+// isGoalSinkReviewNodeLocked 判断当前节点是否为 GoalMode 下携带需求级验收清单的最终汇聚终审节点
+// （无任何下游依赖节点，且图中其余所有节点均已到达终态，避免多汇点 DAG 中早完成的分支抢先做全局验收）。调用方须持 s.mu。
 func (s *Scheduler) isGoalSinkReviewNodeLocked(node *DAGNode) bool {
 	if s.wf == nil || node == nil || !s.wf.GoalMode || len(s.wf.AcceptanceCriteria) == 0 {
 		return false
 	}
-	if s.wf.compiled {
-		return len(s.wf.reverseAdj[node.ID]) == 0
+	if s.wf.compiled && len(s.wf.reverseAdj[node.ID]) > 0 {
+		return false
 	}
 	for _, other := range s.wf.Nodes {
 		if other == nil || other.ID == node.ID {
 			continue
 		}
-		for _, dep := range other.Dependencies {
-			if dep == node.ID {
-				return false
+		if !s.wf.compiled {
+			for _, dep := range other.Dependencies {
+				if dep == node.ID {
+					return false
+				}
 			}
+		}
+		if !other.Status.IsTerminal() {
+			return false
 		}
 	}
 	return true
@@ -1730,25 +1787,19 @@ func (s *Scheduler) snapshotNodeUserAnswersLocked(nodeID string) []WorkflowUserA
 	return out
 }
 
-// suspendNodeForInput 在节点触发 ask_user_input 陷阱后，将增量写入刷入 PriorWrites、
-// 把节点无损退回 NodePending（不扣减尝试额度、不计失败），并通知调度器暂停派发新节点。
-func (s *Scheduler) suspendNodeForInput(node *DAGNode, req *WorkflowInputRequest, savedLoopFb string) {
+// suspendNodeForInput 在节点触发 ask_user_input 陷阱后，将增量写入去重刷入 PriorWrites、
+// 把节点无损退回 NodePending（仅在 Phase 1 刚递增 TotalAttempts 时回退计数），并通知调度器暂停派发新节点。
+func (s *Scheduler) suspendNodeForInput(node *DAGNode, req *WorkflowInputRequest, savedLoopFb string, decrementAttempt bool) {
 	if node == nil || req == nil {
 		return
 	}
 	s.mu.Lock()
-	if !s.terminated {
-		if node.TotalAttempts > 0 {
+	if !s.terminated && !s.abortForSteer {
+		if decrementAttempt && node.TotalAttempts > 0 {
 			node.TotalAttempts--
 		}
 		if len(node.WrittenOps) > 0 {
-			if node.PriorWrites == nil {
-				node.PriorWrites = cloneWrittenOps(node.WrittenOps)
-			} else {
-				for path, ops := range node.WrittenOps {
-					node.PriorWrites[path] = append(node.PriorWrites[path], ops...)
-				}
-			}
+			node.PriorWrites = mergeUniqueWrittenOps(node.PriorWrites, node.WrittenOps)
 		}
 		if savedLoopFb != "" && node.LoopFeedback == "" {
 			node.LoopFeedback = savedLoopFb
@@ -1758,19 +1809,21 @@ func (s *Scheduler) suspendNodeForInput(node *DAGNode, req *WorkflowInputRequest
 		node.StartedAt = nil
 		node.CompletedAt = nil
 
+		cp := cloneInputRequest(req)
+		cp.NodeID = node.ID
+		cp.NodeName = node.Name
+		if cp.QuestionID == "" {
+			cp.QuestionID = generateInputQuestionID(s.wf.ID, node.ID)
+		}
+		if cp.RequestedAt.IsZero() {
+			cp.RequestedAt = time.Now()
+		}
 		if !s.awaitingInput {
-			cp := cloneInputRequest(req)
-			cp.NodeID = node.ID
-			cp.NodeName = node.Name
-			if cp.QuestionID == "" {
-				cp.QuestionID = generateInputQuestionID(s.wf.ID, node.ID)
-			}
-			if cp.RequestedAt.IsZero() {
-				cp.RequestedAt = time.Now()
-			}
 			s.awaitingInput = true
 			s.wf.PendingInput = cp
 			close(s.awaitCh)
+		} else {
+			s.wf.PendingInputQueue = append(s.wf.PendingInputQueue, cp)
 		}
 	}
 	s.mu.Unlock()

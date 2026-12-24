@@ -111,7 +111,11 @@ func (p *CostRecordingProvider) wrapStream(ctx context.Context, params GenerateP
 			if fp, ok := part.(*FinishPart); ok {
 				totalUsage = fp.TotalUsage
 			}
-			wrapped <- part
+			select {
+			case wrapped <- part:
+			case <-ctx.Done():
+				return
+			}
 		}
 		if totalUsage.TotalTokens > 0 {
 			result := &GenerateResult{Usage: totalUsage}

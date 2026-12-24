@@ -127,6 +127,18 @@ func mergeAcceptanceCriteria(existing, extra []AcceptanceCriterion) []Acceptance
 	}
 	out := make([]AcceptanceCriterion, 0, len(existing)+len(extra))
 	seen := make(map[string]struct{}, len(existing)+len(extra))
+	usedIDs := make(map[string]struct{}, len(existing)+len(extra))
+	nextNum := 1
+	nextCriterionID := func() string {
+		for {
+			cand := fmt.Sprintf("r%d", nextNum)
+			nextNum++
+			if _, taken := usedIDs[strings.ToLower(cand)]; !taken {
+				usedIDs[strings.ToLower(cand)] = struct{}{}
+				return cand
+			}
+		}
+	}
 	for _, c := range existing {
 		text := strings.TrimSpace(c.Text)
 		if text == "" {
@@ -136,11 +148,16 @@ func mergeAcceptanceCriteria(existing, extra []AcceptanceCriterion) []Acceptance
 			break
 		}
 		id := strings.TrimSpace(c.ID)
-		if id == "" {
-			id = fmt.Sprintf("r%d", len(out)+1)
+		if id != "" {
+			usedIDs[strings.ToLower(id)] = struct{}{}
 		}
 		seen[strings.ToLower(text)] = struct{}{}
 		out = append(out, AcceptanceCriterion{ID: id, Text: text})
+	}
+	for i := range out {
+		if out[i].ID == "" {
+			out[i].ID = nextCriterionID()
+		}
 	}
 	for _, c := range extra {
 		if len(out) >= maxAcceptanceCriteria {
@@ -156,7 +173,7 @@ func mergeAcceptanceCriteria(existing, extra []AcceptanceCriterion) []Acceptance
 		}
 		seen[key] = struct{}{}
 		out = append(out, AcceptanceCriterion{
-			ID:   fmt.Sprintf("r%d", len(out)+1),
+			ID:   nextCriterionID(),
 			Text: text,
 		})
 	}
@@ -406,6 +423,16 @@ func formatReviewCriteriaBlock(rc reviewCriteriaContext) string {
 	sb.WriteString("- NEVER fabricate node IDs or cite incomplete/noop/blocked nodes.\n")
 	sb.WriteString("- Required JSON shape: {\"passed\": true, \"criteria\": [{\"id\": \"r1\", \"status\": \"satisfied\", \"evidence\": [\"n1\"], \"note\": \"\"}], \"notes\": \"\"}\n")
 	sb.WriteString("  or {\"passed\": false, \"feedback\": \"...\", \"criteria\": [{\"id\": \"r1\", \"status\": \"unmet\", \"evidence\": [], \"note\": \"...\"}], \"notes\": \"\"}")
+	if len(rc.PriorVerdicts) > 0 {
+		sb.WriteString("\n\nPrior criteria verdicts submitted:\n")
+		for _, pv := range rc.PriorVerdicts {
+			fmt.Fprintf(&sb, "- %s: status=%s evidence=[%s]", pv.ID, pv.Status, strings.Join(pv.Evidence, ", "))
+			if strings.TrimSpace(pv.Note) != "" {
+				fmt.Fprintf(&sb, " note=%q", strings.TrimSpace(pv.Note))
+			}
+			sb.WriteByte('\n')
+		}
+	}
 	if strings.TrimSpace(rc.CorrectionHint) != "" {
 		sb.WriteString("\n\n## Correction Required\n")
 		sb.WriteString(strings.TrimSpace(rc.CorrectionHint))

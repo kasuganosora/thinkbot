@@ -328,6 +328,47 @@ func (r *Repository) FindNonTerminal() ([]*Workflow, error) {
 	return result, nil
 }
 
+// FindByStatus 查找处于指定状态集合中的所有工作流（支持 DB 与纯内存模式）。
+func (r *Repository) FindByStatus(statuses ...WorkflowStatus) ([]*Workflow, error) {
+	if len(statuses) == 0 {
+		return nil, nil
+	}
+	want := make(map[WorkflowStatus]struct{}, len(statuses))
+	for _, st := range statuses {
+		want[st] = struct{}{}
+	}
+
+	if r.db != nil {
+		var models []dao.WorkflowModel
+		if err := r.db.Find(&models).Error; err != nil {
+			return nil, errs.Wrap(err, "failed to query workflows from DB")
+		}
+		var result []*Workflow
+		for i := range models {
+			wf, err := FromModel(&models[i])
+			if err != nil {
+				r.logger.Warnw("failed to deserialize workflow during status scan",
+					"workflow_id", models[i].ID, "error", err)
+				continue
+			}
+			if _, ok := want[wf.Status]; ok {
+				result = append(result, wf)
+			}
+		}
+		return result, nil
+	}
+
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	var result []*Workflow
+	for _, wf := range r.cache {
+		if _, ok := want[wf.Status]; ok {
+			result = append(result, cloneWorkflow(wf))
+		}
+	}
+	return result, nil
+}
+
 // FindNeedingContinuation 从 DB 扫描终态且 NeedsContinuation==true 的工作流。
 // 纯内存模式扫描缓存。用于启动续跑恢复：识别「工作流已完成但续跑回复因重启丢失」的
 // 工作流，重新注入续跑消息唤醒 agent（仅一次）。

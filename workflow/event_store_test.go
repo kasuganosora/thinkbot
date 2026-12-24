@@ -143,7 +143,11 @@ func TestEventStore_VaultRedactionAndPayloadCap(t *testing.T) {
 		t.Fatal(err)
 	}
 	const rawSecret = "sk-super-secret-token-987654321"
+	const escapedSecret = `sk-esc&"secret\token<99>`
 	if err := v.Register("", "test_api_key", rawSecret, "unit test secret"); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.Register("", "test_escaped_key", escapedSecret, "escaped secret"); err != nil {
 		t.Fatal(err)
 	}
 	prev := secret.Default()
@@ -154,21 +158,21 @@ func TestEventStore_VaultRedactionAndPayloadCap(t *testing.T) {
 	store := NewEventStore(db, zap.NewNop().Sugar())
 
 	if _, err := store.Append("wf-sec", outbound.EventWorkflowFailed, map[string]any{
-		"error": "upstream auth failed with token " + rawSecret,
+		"error": "upstream auth failed with token " + rawSecret + " and " + escapedSecret,
 	}); err != nil {
 		t.Fatal(err)
 	}
 
-	// Verify raw DB column never stores plaintext secret.
+	// Verify raw DB column never stores plaintext or JSON-escaped secret.
 	var row dao.WorkflowEventModel
 	if err := db.Where("workflow_id = ?", "wf-sec").First(&row).Error; err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(row.PayloadJSON, rawSecret) {
-		t.Fatalf("plaintext secret leaked into workflow_events.payload_json: %s", row.PayloadJSON)
+	if strings.Contains(row.PayloadJSON, rawSecret) || strings.Contains(row.PayloadJSON, "sk-esc") {
+		t.Fatalf("plaintext or escaped secret leaked into workflow_events.payload_json: %s", row.PayloadJSON)
 	}
-	if !strings.Contains(row.PayloadJSON, secret.Placeholder("test_api_key")) {
-		t.Fatalf("expected secret placeholder in payload_json, got: %s", row.PayloadJSON)
+	if !strings.Contains(row.PayloadJSON, secret.Placeholder("test_api_key")) || !strings.Contains(row.PayloadJSON, secret.Placeholder("test_escaped_key")) {
+		t.Fatalf("expected secret placeholders in payload_json, got: %s", row.PayloadJSON)
 	}
 
 	// Verify > 16 KiB payload is truncated cleanly into valid JSON.

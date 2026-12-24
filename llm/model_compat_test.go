@@ -405,3 +405,112 @@ func TestOrchestrateStream_SchemaStillRejectedDoesNotLoop(t *testing.T) {
 		t.Fatalf("expected exactly 2 provider calls (initial + 1 retry), got %d", prov.calls)
 	}
 }
+
+type preOutputLifecycleRejectProvider struct {
+	calls int
+}
+
+func (p *preOutputLifecycleRejectProvider) Name() string { return "mock-lifecycle-reject" }
+func (p *preOutputLifecycleRejectProvider) DoGenerate(context.Context, GenerateParams) (*GenerateResult, error) {
+	return nil, nil
+}
+func (p *preOutputLifecycleRejectProvider) DoStream(_ context.Context, _ GenerateParams) (*StreamResult, error) {
+	p.calls++
+	call := p.calls
+	ch := make(chan StreamPart, 8)
+	go func() {
+		defer close(ch)
+		ch <- &StartPart{}
+		ch <- &StartStepPart{}
+		if call == 1 {
+			err := ClassifyProviderHTTPFailure("mock-lifecycle-reject", http.StatusBadRequest,
+				[]byte(`{"error":{"type":"invalid_request_error","param":"tools[0].function.parameters","message":"unsupported keyword additionalProperties in function.parameters"}}`), nil)
+			ch <- &ErrorPart{Error: err}
+			return
+		}
+		ch <- &TextDeltaPart{Text: "clean"}
+		ch <- &FinishStepPart{FinishReason: FinishReasonStop}
+		ch <- &FinishPart{FinishReason: FinishReasonStop}
+	}()
+	return &StreamResult{Stream: ch}, nil
+}
+
+func TestOrchestrateStream_PreOutputLifecyclePartsNotDuplicatedOnSchemaRetry(t *testing.T) {
+	prov := &preOutputLifecycleRejectProvider{}
+	sr, err := OrchestrateStream(context.Background(), prov, &OrchestrateConfig{
+		Params: GenerateParams{
+			Model:    &Model{ID: "gpt-5"},
+			Messages: []Message{UserMessage("hi")},
+			Tools:    makeStrictTestTools(),
+		},
+		MaxSteps: 2,
+	})
+	if err != nil {
+		t.Fatalf("OrchestrateStream start error: %v", err)
+	}
+	var startParts, startSteps int
+	for part := range sr.Stream {
+		switch part.(type) {
+		case *StartPart:
+			startParts++
+		case *StartStepPart:
+			startSteps++
+		}
+	}
+	if startParts != 1 || startSteps != 1 {
+		t.Fatalf("expected 1 StartPart and 1 StartStepPart after silent schema retry, got start=%d startStep=%d", startParts, startSteps)
+	}
+}
+
+type midStreamErrorAfterToolProvider struct{}
+
+func (p *midStreamErrorAfterToolProvider) Name() string { return "mock-midstream-err" }
+func (p *midStreamErrorAfterToolProvider) DoGenerate(context.Context, GenerateParams) (*GenerateResult, error) {
+	return nil, nil
+}
+func (p *midStreamErrorAfterToolProvider) DoStream(context.Context, GenerateParams) (*StreamResult, error) {
+	ch := make(chan StreamPart, 6)
+	go func() {
+		defer close(ch)
+		ch <- &StreamToolCallPart{
+			ToolCallID: "c1",
+			ToolName:   "echo",
+			Input:      map[string]any{"query": "boom"},
+		}
+		ch <- &ErrorPart{Error: ClassifyProviderHTTPFailure("mock-midstream-err", http.StatusBadGateway, []byte(`{"error":"upstream reset"}`), nil)}
+	}()
+	return &StreamResult{Stream: ch}, nil
+}
+
+func TestOrchestrateStream_InBandErrorStopsBeforeToolExecution(t *testing.T) {
+	toolRuns := 0
+	tools := makeStrictTestTools()
+	tools[0].Execute = func(_ *ToolExecContext, _ any) (any, error) {
+		toolRuns++
+		return "ran", nil
+	}
+	sr, err := OrchestrateStream(context.Background(), &midStreamErrorAfterToolProvider{}, &OrchestrateConfig{
+		Params: GenerateParams{
+			Model:    &Model{ID: "gpt-5"},
+			Messages: []Message{UserMessage("hi")},
+			Tools:    tools,
+		},
+		MaxSteps: 3,
+	})
+	if err != nil {
+		t.Fatalf("OrchestrateStream start error: %v", err)
+	}
+	var sawErr bool
+	for part := range sr.Stream {
+		if _, ok := part.(*ErrorPart); ok {
+			sawErr = true
+		}
+	}
+	if !sawErr {
+		t.Fatal("expected ErrorPart from mid-stream failure")
+	}
+	if toolRuns != 0 {
+		t.Fatalf("must not execute flushed tool calls after fatal mid-stream ErrorPart, ran %d times", toolRuns)
+	}
+}
+

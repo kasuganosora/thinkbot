@@ -66,18 +66,25 @@ func NewWorkflowService(db *gorm.DB, store *config.Store, tp trace.TracerProvide
 // 真实审查报告退化成 48~117 字的「我将先探索项目结构…」纯计划，
 // 且照样通过 review 被判 completed，等于静默把工作成果丢掉。
 func (ws *WorkflowService) Manager() (*workflow.Manager, error) {
+	// 优先复用 bot 侧已装配工具的引擎（放在 ws.mgr 之前，避免启动早期在无在线 bot 时初始化了
+	// 无工具 ws.mgr 后，即使后续 bot 启动也永久粘滞在无工具兜底实例上）。
+	// 刻意不缓存到 ws.mgr：bot 可能重启或切换模型，每次取当前最新的那个。
+	if ws.botSvc != nil {
+		if shared := ws.botSvc.WorkflowEngine(""); shared != nil {
+			return shared, nil
+		}
+	}
+
 	ws.mu.Lock()
 	defer ws.mu.Unlock()
 
+	if ws.botSvc != nil {
+		if shared := ws.botSvc.WorkflowEngine(""); shared != nil {
+			return shared, nil
+		}
+	}
 	if ws.mgr != nil {
 		return ws.mgr, nil
-	}
-
-	// 优先复用 bot 侧已装配工具的引擎。
-	// **刻意不缓存到 ws.mgr**：bot 可能重启或切换模型，每次取当前最新的那个，
-	// 避免长期持有一个已被 StopBot 关闭的引擎。
-	if shared := ws.botSvc.WorkflowEngine(""); shared != nil {
-		return shared, nil
 	}
 
 	// 从 BotService 获取 LLM Provider（含当前主模型定义，用于推导分析器 max_tokens）
@@ -97,6 +104,10 @@ func (ws *WorkflowService) Manager() (*workflow.Manager, error) {
 		Store:          ws.store,
 		ModelDef:       modelDef,
 		EventBus:       ws.bus,
+	})
+	// 兜底引擎仅接管无活跃专属引擎的 BotID 交互回调，绝不抢跑已启动 Bot 的工作流。
+	mgr.SetBotFilter(func(botID string) bool {
+		return botID == "" || ws.botSvc == nil || ws.botSvc.WorkflowEngineExact(botID) == nil
 	})
 
 	ws.mgr = mgr
@@ -160,6 +171,9 @@ func (ws *WorkflowService) resolveWorkflowBotID(wfID string) string {
 func (ws *WorkflowService) Close() {
 	ws.mu.Lock()
 	defer ws.mu.Unlock()
+	if ws.mgr != nil {
+		ws.mgr.Close()
+	}
 	if ws.saMgr != nil {
 		ws.saMgr.CloseAll()
 	}
@@ -171,7 +185,16 @@ func (ws *WorkflowService) Recover(ctx context.Context) (*workflow.RecoveryResul
 		engines := ws.botSvc.AllWorkflowEngines()
 		if len(engines) > 0 {
 			combined := &workflow.RecoveryResult{}
+			onlineBots := make(map[string]bool, len(engines))
+			var anyMgr *workflow.Manager
 			for botID, mgr := range engines {
+				onlineBots[botID] = true
+				if mgr == nil {
+					continue
+				}
+				if anyMgr == nil {
+					anyMgr = mgr
+				}
 				res, err := mgr.RecoverForBot(ctx, botID)
 				if err != nil {
 					ws.logger.Warnw("workflow recovery failed for bot engine", "bot_id", botID, "err", err)
@@ -179,9 +202,9 @@ func (ws *WorkflowService) Recover(ctx context.Context) (*workflow.RecoveryResul
 				}
 				mergeRecoveryResult(combined, res)
 			}
-			// 兜底：无 BotID 或所属 Bot 未在线的存量工作流交给通用引擎处理。
-			if fallback, err := ws.Manager(); err == nil && fallback != nil {
-				if res, err := fallback.Recover(ctx); err == nil {
+			// 兜底：仅恢复无 BotID 或所属 Bot 未在线的存量工作流，绝不跨引擎重复恢复在线 Bot 工作流。
+			if anyMgr != nil {
+				if res, err := anyMgr.RecoverExcludingBots(ctx, onlineBots); err == nil {
 					mergeRecoveryResult(combined, res)
 				}
 			}

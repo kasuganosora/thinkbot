@@ -156,6 +156,31 @@ func TestParseToolArguments(t *testing.T) {
 			wantErr: true,
 		},
 		{
+			name: "null_returns_empty_object",
+			raw:  `null`,
+			checkFunc: func(t *testing.T, got any) {
+				m, ok := got.(map[string]any)
+				if !ok || m == nil || len(m) != 0 {
+					t.Fatalf("got %#v, want non-nil empty map", got)
+				}
+			},
+		},
+		{
+			name: "empty_double_encoded_returns_empty_object",
+			raw:  `""`,
+			checkFunc: func(t *testing.T, got any) {
+				m, ok := got.(map[string]any)
+				if !ok || m == nil || len(m) != 0 {
+					t.Fatalf("got %#v, want non-nil empty map", got)
+				}
+			},
+		},
+		{
+			name:    "reject_malformed_double_encoded_object",
+			raw:     `"{\"cmd\": \"echo hi"`,
+			wantErr: true,
+		},
+		{
 			name:    "reject_trailing_junk",
 			raw:     `{"a": 1} {"b": 2}`,
 			wantErr: true,

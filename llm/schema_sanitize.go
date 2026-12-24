@@ -45,6 +45,17 @@ func streamSingleStepWithSchemaRetry(ctx context.Context, prov Provider, params 
 
 		emitted := false
 		retried := false
+		var bufferedPreParts []StreamPart
+		flushPreParts := func() bool {
+			for _, bp := range bufferedPreParts {
+				if !send(bp) {
+					bufferedPreParts = nil
+					return false
+				}
+			}
+			bufferedPreParts = nil
+			return true
+		}
 		for part := range provSR.Stream {
 			if retried {
 				continue
@@ -53,12 +64,20 @@ func streamSingleStepWithSchemaRetry(ctx context.Context, prov Provider, params 
 			case *ErrorPart:
 				if !emitted && IsToolSchemaRejectedError(p.Error) {
 					retried = true
+					bufferedPreParts = nil
 					if logger := traceid.L(ctx); logger != nil {
 						logger.Warnw("tool schema rejected on single-step stream, retrying once with validation keywords stripped",
 							"provider", prov.Name(), "model", modelIDForParams(params))
 					}
 					continue
 				}
+				if !flushPreParts() {
+					return
+				}
+				if !send(part) {
+					return
+				}
+				continue
 			case *TextDeltaPart:
 				if p.Text != "" {
 					emitted = true
@@ -70,12 +89,24 @@ func streamSingleStepWithSchemaRetry(ctx context.Context, prov Provider, params 
 			case *StreamToolCallPart:
 				emitted = true
 			}
+			if !emitted {
+				bufferedPreParts = append(bufferedPreParts, part)
+				continue
+			}
+			if len(bufferedPreParts) > 0 {
+				if !flushPreParts() {
+					return
+				}
+			}
 			if !send(part) {
 				return
 			}
 		}
 
 		if !retried {
+			if len(bufferedPreParts) > 0 {
+				_ = flushPreParts()
+			}
 			return
 		}
 		params.Tools = sanitizeToolsForModel(baseTools, compat, true)
@@ -95,14 +126,22 @@ func streamSingleStepWithSchemaRetry(ctx context.Context, prov Provider, params 
 }
 
 var stripValidationSchemaKeys = map[string]struct{}{
-	"pattern":     {},
-	"format":      {},
-	"minLength":   {},
-	"maxLength":   {},
-	"minItems":    {},
-	"maxItems":    {},
-	"uniqueItems": {},
-	"$schema":     {},
+	"pattern":              {},
+	"format":               {},
+	"minLength":            {},
+	"maxLength":            {},
+	"minItems":             {},
+	"maxItems":             {},
+	"uniqueItems":          {},
+	"minimum":              {},
+	"maximum":              {},
+	"exclusiveMinimum":     {},
+	"exclusiveMaximum":     {},
+	"multipleOf":           {},
+	"minProperties":        {},
+	"maxProperties":        {},
+	"additionalProperties": {},
+	"$schema":              {},
 }
 
 var lengthLimitSchemaKeys = map[string]struct{}{
@@ -188,7 +227,7 @@ func sanitizeSchemaObject(src map[string]any, compat ModelCompat, stripAll bool)
 		}
 
 		switch k {
-		case "properties", "$defs", "definitions", "patternProperties":
+		case "properties", "$defs", "definitions", "patternProperties", "dependentSchemas":
 			if subMap, ok := v.(map[string]any); ok {
 				cp := make(map[string]any, len(subMap))
 				for propName, propVal := range subMap {
@@ -201,12 +240,24 @@ func sanitizeSchemaObject(src map[string]any, compat ModelCompat, stripAll bool)
 				dst[k] = cp
 				continue
 			}
-		case "items", "additionalProperties":
+		case "items", "additionalProperties", "not", "if", "then", "else", "propertyNames":
 			if subSchema, ok := v.(map[string]any); ok {
 				dst[k] = sanitizeSchemaObject(subSchema, compat, stripAll)
 				continue
 			}
-		case "anyOf", "oneOf", "allOf":
+			if arr, ok := v.([]any); ok {
+				cp := make([]any, len(arr))
+				for i, item := range arr {
+					if itemSchema, ok := item.(map[string]any); ok {
+						cp[i] = sanitizeSchemaObject(itemSchema, compat, stripAll)
+					} else {
+						cp[i] = cloneSchemaArbitrary(item)
+					}
+				}
+				dst[k] = cp
+				continue
+			}
+		case "anyOf", "oneOf", "allOf", "prefixItems":
 			if arr, ok := v.([]any); ok {
 				cp := make([]any, len(arr))
 				for i, item := range arr {

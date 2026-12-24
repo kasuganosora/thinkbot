@@ -6,6 +6,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"go.uber.org/zap"
 	"gorm.io/gorm"
@@ -22,6 +23,9 @@ const (
 
 	// maxEventsPerWorkflow 单条工作流最多保留的持久化事件条数，防止超长循环撑爆 SQLite。
 	maxEventsPerWorkflow = 2000
+
+	// maxMemEventWorkflows 限制纯内存事件存储最多保留的工作流键数，防止无界增长。
+	maxMemEventWorkflows = 500
 
 	// defaultEventRetention 历史事件默认保留 30 天（由 SweepStale 周期顺带清理）。
 	defaultEventRetention = 30 * 24 * time.Hour
@@ -67,8 +71,8 @@ func NewEventStore(db *gorm.DB, logger *zap.SugaredLogger) EventStore {
 	return newGORMEventStore(db, logger, maxEventsPerWorkflow)
 }
 
-// encodeEventPayload 将事件数据序列化为 JSON，经 Vault 脱敏并按 16 KiB rune 上限截断。
-// 截断后仍保证输出是合法 JSON 对象（{"truncated":true,"preview":"..."}）。
+// encodeEventPayload 将事件数据序列化为 JSON，经 Vault 结构化脱敏（防止 JSON 转义字符如 \u0026 / \" / \\ 绕过字符串匹配）
+// 并按 16 KiB rune 上限截断。截断后仍保证输出是合法 JSON 对象（{"truncated":true,"preview":"..."}）。
 func encodeEventPayload(data map[string]any) string {
 	if len(data) == 0 {
 		return "{}"
@@ -77,8 +81,22 @@ func encodeEventPayload(data map[string]any) string {
 	if err != nil {
 		return "{}"
 	}
-	redacted := secret.Default().Redact(string(rawBytes))
-	if len([]rune(redacted)) <= maxEventPayloadRunes {
+	vault := secret.Default()
+	redacted := string(rawBytes)
+	if vault.HasValues() {
+		var generic any
+		if uerr := json.Unmarshal(rawBytes, &generic); uerr == nil {
+			generic = vault.RedactValue(generic)
+			if rbytes, merr := json.Marshal(generic); merr == nil {
+				redacted = string(rbytes)
+			} else {
+				redacted = vault.Redact(redacted)
+			}
+		} else {
+			redacted = vault.Redact(redacted)
+		}
+	}
+	if utf8.RuneCountInString(redacted) <= maxEventPayloadRunes {
 		return redacted
 	}
 	preview, _ := truncateRunesUTF8(redacted, maxEventPayloadRunes-128, "...")
@@ -230,54 +248,52 @@ func (s *gormEventStore) PruneWorkflow(wfID string, maxKeep int) error {
 	if err := s.ensureTable(); err != nil {
 		return err
 	}
-	var total int64
-	if err := s.db.Model(&dao.WorkflowEventModel{}).Where("workflow_id = ?", wfID).Count(&total).Error; err != nil {
-		return err
-	}
-	excess := int(total) - maxKeep
-	if excess <= 0 {
-		return nil
-	}
-
-	// 优先裁剪最早的节点细粒度事件（workflow.node.%），保留工作流级里程碑事件。
-	var nodeSeqs []int64
-	if err := s.db.Model(&dao.WorkflowEventModel{}).
-		Select("seq").
-		Where("workflow_id = ? AND event_type LIKE ?", wfID, "workflow.node.%").
-		Order("seq ASC").
-		Limit(excess).
-		Pluck("seq", &nodeSeqs).Error; err != nil {
-		return err
-	}
-	if len(nodeSeqs) > 0 {
-		if err := s.db.Where("seq IN ?", nodeSeqs).Delete(&dao.WorkflowEventModel{}).Error; err != nil {
+	err := s.db.Transaction(func(tx *gorm.DB) error {
+		var total int64
+		if err := tx.Model(&dao.WorkflowEventModel{}).Where("workflow_id = ?", wfID).Count(&total).Error; err != nil {
 			return err
 		}
-		excess -= len(nodeSeqs)
-	}
-	if excess <= 0 {
-		return nil
-	}
+		excess := int(total) - maxKeep
+		if excess <= 0 {
+			return nil
+		}
 
-	var oldestSeqs []int64
-	if err := s.db.Model(&dao.WorkflowEventModel{}).
-		Select("seq").
-		Where("workflow_id = ?", wfID).
-		Order("seq ASC").
-		Limit(excess).
-		Pluck("seq", &oldestSeqs).Error; err != nil {
-		return err
+		// 优先使用子查询裁剪最早的节点细粒度事件（workflow.node.%），避免大 IN 参数列表触碰 SQLite 变量上限。
+		res := tx.Exec(
+			`DELETE FROM workflow_events WHERE seq IN (SELECT seq FROM workflow_events WHERE workflow_id = ? AND event_type LIKE ? ORDER BY seq ASC LIMIT ?)`,
+			wfID, "workflow.node.%", excess,
+		)
+		if res.Error != nil {
+			return res.Error
+		}
+		excess -= int(res.RowsAffected)
+		if excess <= 0 {
+			return nil
+		}
+
+		return tx.Exec(
+			`DELETE FROM workflow_events WHERE seq IN (SELECT seq FROM workflow_events WHERE workflow_id = ? ORDER BY seq ASC LIMIT ?)`,
+			wfID, excess,
+		).Error
+	})
+	s.mu.Lock()
+	delete(s.appends, wfID)
+	if len(s.appends) > maxMemEventWorkflows {
+		s.appends = make(map[string]int)
 	}
-	if len(oldestSeqs) > 0 {
-		return s.db.Where("seq IN ?", oldestSeqs).Delete(&dao.WorkflowEventModel{}).Error
-	}
-	return nil
+	s.mu.Unlock()
+	return err
 }
 
 func (s *gormEventStore) PruneOlderThan(cutoff time.Time) error {
 	if err := s.ensureTable(); err != nil {
 		return err
 	}
+	s.mu.Lock()
+	if len(s.appends) > maxMemEventWorkflows {
+		s.appends = make(map[string]int)
+	}
+	s.mu.Unlock()
 	return s.db.Where("created_at < ?", cutoff).Delete(&dao.WorkflowEventModel{}).Error
 }
 
@@ -319,8 +335,32 @@ func (s *memEventStore) Append(wfID string, eventType outbound.EventType, data m
 	if len(s.byWF[wfID]) > s.maxKeep {
 		s.pruneWorkflowLocked(wfID, s.maxKeep)
 	}
+	if len(s.byWF) > maxMemEventWorkflows {
+		s.evictOldestWorkflowLocked(wfID)
+	}
 	s.mu.Unlock()
 	return seq, nil
+}
+
+func (s *memEventStore) evictOldestWorkflowLocked(protectWFID string) {
+	var oldestWF string
+	var oldestSeq int64
+	for id, rows := range s.byWF {
+		if id == protectWFID {
+			continue
+		}
+		var lastSeq int64
+		if len(rows) > 0 {
+			lastSeq = rows[len(rows)-1].Seq
+		}
+		if oldestWF == "" || lastSeq < oldestSeq {
+			oldestWF = id
+			oldestSeq = lastSeq
+		}
+	}
+	if oldestWF != "" {
+		delete(s.byWF, oldestWF)
+	}
 }
 
 func (s *memEventStore) ListAfter(wfID string, afterSeq int64, limit int) ([]PersistedWorkflowEvent, bool, error) {

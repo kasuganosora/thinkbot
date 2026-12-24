@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"github.com/kasuganosora/thinkbot/agent/outbound"
-	"github.com/kasuganosora/thinkbot/internal/interaction"
 	"github.com/kasuganosora/thinkbot/subagent"
 	"github.com/kasuganosora/thinkbot/util/errs"
 	"github.com/kasuganosora/thinkbot/util/strutil"
@@ -176,7 +175,7 @@ func (m *Manager) Steer(ctx context.Context, wfID string, req SteerRequest) (*St
 		return abandon(err)
 	}
 	switch latest.Status {
-	case WorkflowPaused, WorkflowInterrupted, WorkflowFailed, WorkflowRunning:
+	case WorkflowPaused, WorkflowAwaitingInput, WorkflowInterrupted, WorkflowFailed, WorkflowRunning:
 	default:
 		return abandon(errs.Conflict(fmt.Sprintf("workflow %s transitioned to %s while preparing steer", wfID, latest.Status)))
 	}
@@ -230,11 +229,17 @@ func (m *Manager) Steer(ctx context.Context, wfID string, req SteerRequest) (*St
 	}
 
 	// 校验通过，应用到 latest 并落库重启。
-	var pendingQID string
-	if latest.PendingInput != nil {
-		pendingQID = latest.PendingInput.QuestionID
-		latest.PendingInput = nil
+	var pendingQIDs []string
+	if latest.PendingInput != nil && latest.PendingInput.QuestionID != "" {
+		pendingQIDs = append(pendingQIDs, latest.PendingInput.QuestionID)
 	}
+	for _, qreq := range latest.PendingInputQueue {
+		if qreq != nil && qreq.QuestionID != "" {
+			pendingQIDs = append(pendingQIDs, qreq.QuestionID)
+		}
+	}
+	latest.PendingInput = nil
+	latest.PendingInputQueue = nil
 	latest.Nodes = combined
 	if latest.GoalMode && len(extraCriteria) > 0 {
 		latest.AcceptanceCriteria = mergeAcceptanceCriteria(latest.AcceptanceCriteria, extraCriteria)
@@ -257,9 +262,8 @@ func (m *Manager) Steer(ctx context.Context, wfID string, req SteerRequest) (*St
 	if err := m.repo.SaveWithOptions(latest, SaveOptions{AllowReopen: true}); err != nil {
 		return abandon(errs.Wrap(err, "failed to persist replanned workflow"))
 	}
-	if pendingQID != "" {
-		_ = interaction.Default().Cancel(pendingQID)
-		interaction.Default().CleanupFinal(pendingQID)
+	for _, qid := range pendingQIDs {
+		m.cancelPendingInput(qid)
 	}
 
 	m.emitWorkflowEvent(ctx, wfID, outbound.EventWorkflowReplanned, map[string]any{
@@ -327,18 +331,26 @@ func (m *Manager) Steer(ctx context.Context, wfID string, req SteerRequest) (*St
 }
 
 // wireGoalModeRemaining 在 GoalMode 增量重规划时仅为新生成的节点补齐 review/feedback 接线，
-// 绝不修改已冻结的 NodeCompleted 锚点节点。
+// 绝不修改已冻结的 NodeCompleted 锚点节点，同时剥离新节点 Feedback 中指向冻结锚点或不存在节点的无效边。
 func wireGoalModeRemaining(nodes []*DAGNode, completedIDs map[string]struct{}) {
 	if len(nodes) == 0 {
 		return
 	}
+	validIDs := make(map[string]bool, len(nodes))
 	isDependency := make(map[string]bool, len(nodes))
 	for _, n := range nodes {
+		if n == nil {
+			continue
+		}
+		validIDs[n.ID] = true
 		for _, dep := range n.Dependencies {
 			isDependency[dep] = true
 		}
 	}
 	for _, n := range nodes {
+		if n == nil {
+			continue
+		}
 		if _, frozen := completedIDs[n.ID]; frozen {
 			continue
 		}
@@ -346,7 +358,25 @@ func wireGoalModeRemaining(nodes []*DAGNode, completedIDs map[string]struct{}) {
 			n.Review = true
 		}
 		if len(n.Feedback) > 0 {
-			continue
+			filtered := make([]string, 0, len(n.Feedback))
+			seenFB := make(map[string]bool, len(n.Feedback))
+			for _, fid := range n.Feedback {
+				if _, frozen := completedIDs[fid]; frozen {
+					continue
+				}
+				if !validIDs[fid] || seenFB[fid] {
+					continue
+				}
+				seenFB[fid] = true
+				filtered = append(filtered, fid)
+				if len(filtered) >= maxFeedbackEdges {
+					break
+				}
+			}
+			n.Feedback = filtered
+			if len(n.Feedback) > 0 {
+				continue
+			}
 		}
 		if isDependency[n.ID] || len(n.Dependencies) == 0 {
 			n.Feedback = []string{n.ID}
@@ -358,7 +388,7 @@ func wireGoalModeRemaining(nodes []*DAGNode, completedIDs map[string]struct{}) {
 			if _, frozen := completedIDs[dep]; frozen {
 				continue
 			}
-			if seen[dep] {
+			if !validIDs[dep] || seen[dep] {
 				continue
 			}
 			seen[dep] = true

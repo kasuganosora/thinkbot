@@ -222,8 +222,8 @@ func (w *Watchdog) fire(gen uint64) {
 		w.mu.Unlock()
 		return
 	}
-	w.cancel()
 	w.timedOut.Store(true)
+	w.cancel()
 	cb := w.onTimeout
 	name := w.name
 	w.mu.Unlock()

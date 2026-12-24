@@ -1,11 +1,14 @@
 package api
 
 import (
+	"context"
 	"strconv"
 	"strings"
 
 	"github.com/gin-gonic/gin"
 
+	"github.com/kasuganosora/thinkbot/auth"
+	"github.com/kasuganosora/thinkbot/dao"
 	"github.com/kasuganosora/thinkbot/util/errs"
 	"github.com/kasuganosora/thinkbot/workflow"
 )
@@ -16,6 +19,62 @@ import (
 // Agents create workflows through the task tool.
 // A running workflow can be stopped immediately with POST /api/workflows/:wfId/terminate.
 // ============================================================================
+
+// workflowOwnedByUser 判断当前登录用户是否有权查看或控制指定工作流：
+//   - 拥有 bot.manage 权限的管理员可访问全部工作流；
+//   - 普通用户仅可访问本人发起的工作流（Web 会话匹配 Origin.UserID；非 Web 渠道通过 bindSvc 核验身份映射）；
+//   - 缺失 Origin 的存量/系统工作流对非管理员默认拒绝（fail closed）。
+func (s *Server) workflowOwnedByUser(ctx context.Context, wf *workflow.Workflow, user *dao.User) bool {
+	if wf == nil || user == nil {
+		return false
+	}
+	if auth.HasPermission(user.Role, auth.PermBotManage) {
+		return true
+	}
+	if wf.Origin == nil || strings.TrimSpace(wf.Origin.UserID) == "" {
+		return false
+	}
+	uidStr := strconv.FormatUint(uint64(user.ID), 10)
+	if wf.Origin.ChannelType == "web" {
+		return wf.Origin.UserID == uidStr || wf.Origin.UserID == webChatID(user.ID)
+	}
+	if wf.Origin.ChannelType != "" && s.bindSvc != nil {
+		mapping, err := s.bindSvc.ResolveBySource(ctx, wf.Origin.ChannelType, wf.Origin.UserID)
+		return err == nil && mapping != nil && mapping.UserID == user.ID
+	}
+	return false
+}
+
+// authorizeWorkflowAccess 校验当前请求对 wfID 的访问权限。
+// 生产路由全部挂载在 cookieAuth 中间件下（ContextKeyUser 必存在）；
+// 当独立单元测试未注入 authSvc 直接裸调 handler 时保持向后兼容放行。
+func (s *Server) authorizeWorkflowAccess(c *gin.Context, mgr *workflow.Manager, wfID string) (*workflow.Workflow, bool) {
+	user := currentUser(c)
+	if user == nil {
+		if s.authSvc != nil {
+			Fail(c, errs.Unauthorized("authentication required"))
+			return nil, false
+		}
+		return nil, true
+	}
+	if auth.HasPermission(user.Role, auth.PermBotManage) {
+		return nil, true
+	}
+	wf, err := mgr.GetWorkflow(wfID)
+	if err != nil {
+		if strings.Contains(strings.ToLower(err.Error()), "not found") {
+			Fail(c, errs.NotFound("workflow not found"))
+		} else {
+			Fail(c, errs.Wrap(err, "failed to load workflow"))
+		}
+		return nil, false
+	}
+	if !s.workflowOwnedByUser(c.Request.Context(), wf, user) {
+		Fail(c, errs.Forbidden("workflow does not belong to current user"))
+		return nil, false
+	}
+	return wf, true
+}
 
 // handleGetSessionWorkflow 返回指定 bot + 会话最近提交的一条工作流。
 // GET /api/session-workflow?botId=xxx&sessionId=yyy
@@ -52,6 +111,10 @@ func (s *Server) handleGetSessionWorkflow(c *gin.Context) {
 
 	wf := mgr.LatestWorkflowForSession(botID, c.Query("sessionId"))
 	if wf == nil {
+		OK(c, gin.H{"workflow": nil})
+		return
+	}
+	if user := currentUser(c); user != nil && !s.workflowOwnedByUser(c.Request.Context(), wf, user) {
 		OK(c, gin.H{"workflow": nil})
 		return
 	}
@@ -123,6 +186,9 @@ func (s *Server) handleGetWorkflowStatus(c *gin.Context) {
 		Fail(c, errs.Wrap(err, "workflow engine not available"))
 		return
 	}
+	if _, ok := s.authorizeWorkflowAccess(c, mgr, wfID); !ok {
+		return
+	}
 
 	result, err := mgr.GetStatus(wfID)
 	if err != nil {
@@ -152,6 +218,9 @@ func (s *Server) handleGetWorkflowNodes(c *gin.Context) {
 	mgr, err := s.workflowSvc.ManagerForWorkflow(wfID)
 	if err != nil {
 		Fail(c, errs.Wrap(err, "workflow engine not available"))
+		return
+	}
+	if _, ok := s.authorizeWorkflowAccess(c, mgr, wfID); !ok {
 		return
 	}
 
@@ -197,6 +266,9 @@ func (s *Server) handleGetWorkflowEvents(c *gin.Context) {
 	mgr, err := s.workflowSvc.ManagerForWorkflow(wfID)
 	if err != nil {
 		Fail(c, errs.Wrap(err, "workflow engine not available"))
+		return
+	}
+	if _, ok := s.authorizeWorkflowAccess(c, mgr, wfID); !ok {
 		return
 	}
 
@@ -263,30 +335,15 @@ func (s *Server) handleWorkflowMetrics(c *gin.Context) {
 
 // handleContinueWorkflow 手动重触发工作流续跑。
 // POST /api/workflows/:wfId/continue
-//
-// 用途：工作流已完成、但续跑 agent 的回复因服务重启丢失（续跑消息已注入、agent 上下文
-// 随引擎关闭丢失、回复从未落库）时，前端「继续」按钮或运维手动调用本接口，重新注入续跑
-// 消息唤醒 agent，把丢失的续跑回复补回来。也可用于启动期自动续跑未能覆盖的边界场景。
-//
-// 与节点重试不同：续跑作用于「已终态的工作流」，重新把工作流结果作为系统消息注入会话，
-// 让 agent 基于各节点真实产出继续完成最初需求。可被同一生命周期内多次调用（每次都重新注入）。
-//
-// @Summary      续跑工作流
-// @Description  重新注入续跑消息，唤醒 agent 继续完成最初需求（用于续跑回复因重启丢失的恢复）
-// @Tags         工作流
-// @Produce      json
-// @Param        wfId  path  string  true  "工作流 ID"
-// @Success      200   {object}  Response
-// @Failure      400   {object}  Response
-// @Failure      500   {object}  Response
-// @Security     CookieAuth
-// @Router       /api/workflows/{wfId}/continue [post]
 func (s *Server) handleContinueWorkflow(c *gin.Context) {
 	wfID := c.Param("wfId")
 
 	mgr, err := s.workflowSvc.ManagerForWorkflow(wfID)
 	if err != nil {
 		Fail(c, errs.Wrap(err, "workflow engine not available"))
+		return
+	}
+	if _, ok := s.authorizeWorkflowAccess(c, mgr, wfID); !ok {
 		return
 	}
 
@@ -306,17 +363,6 @@ func (s *Server) handleContinueWorkflow(c *gin.Context) {
 
 // handleTerminateWorkflow cancels a running workflow and persists terminated.
 // POST /api/workflows/:wfId/terminate
-//
-// @Summary      Terminate a workflow
-// @Description  Cancels a running workflow and its subagents, and persists terminated. An already-terminated workflow stays successful; completed or failed returns 409.
-// @Tags         Workflow
-// @Produce      json
-// @Param        wfId  path  string  true  "Workflow ID"
-// @Success      200   {object}  Response
-// @Failure      404   {object}  Response
-// @Failure      409   {object}  Response
-// @Security     CookieAuth
-// @Router       /api/workflows/{wfId}/terminate [post]
 func (s *Server) handleTerminateWorkflow(c *gin.Context) {
 	wfID := c.Param("wfId")
 	if strings.TrimSpace(wfID) == "" {
@@ -329,6 +375,9 @@ func (s *Server) handleTerminateWorkflow(c *gin.Context) {
 		Fail(c, errs.Wrap(err, "workflow engine not available"))
 		return
 	}
+	if _, ok := s.authorizeWorkflowAccess(c, mgr, wfID); !ok {
+		return
+	}
 	if err := mgr.Terminate(wfID); err != nil {
 		Fail(c, errs.Wrap(err, "failed to terminate workflow"))
 		return
@@ -339,21 +388,6 @@ func (s *Server) handleTerminateWorkflow(c *gin.Context) {
 
 // handleResumeWorkflow continues a stopped workflow from its unfinished nodes.
 // POST /api/workflows/:wfId/resume
-//
-// Completed nodes are kept. A workflow that is already running, analyzing, or
-// completed returns 409. An unknown id returns 404.
-//
-// @Summary      Resume a workflow
-// @Description  Continues a paused, terminated, failed, or interrupted workflow. Completed nodes are kept; unfinished nodes return to pending. Running, analyzing, or completed workflows return 409.
-// @Tags         Workflow
-// @Produce      json
-// @Param        wfId  path  string  true  "Workflow ID"
-// @Success      200   {object}  Response
-// @Failure      400   {object}  Response
-// @Failure      404   {object}  Response
-// @Failure      409   {object}  Response
-// @Security     CookieAuth
-// @Router       /api/workflows/{wfId}/resume [post]
 func (s *Server) handleResumeWorkflow(c *gin.Context) {
 	wfID := c.Param("wfId")
 	if strings.TrimSpace(wfID) == "" {
@@ -364,6 +398,9 @@ func (s *Server) handleResumeWorkflow(c *gin.Context) {
 	mgr, err := s.workflowSvc.ManagerForWorkflow(wfID)
 	if err != nil {
 		Fail(c, errs.Wrap(err, "workflow engine not available"))
+		return
+	}
+	if _, ok := s.authorizeWorkflowAccess(c, mgr, wfID); !ok {
 		return
 	}
 	if err := mgr.Resume(wfID); err != nil {
@@ -386,6 +423,9 @@ func (s *Server) handlePauseWorkflow(c *gin.Context) {
 	mgr, err := s.workflowSvc.ManagerForWorkflow(wfID)
 	if err != nil {
 		Fail(c, errs.Wrap(err, "workflow engine not available"))
+		return
+	}
+	if _, ok := s.authorizeWorkflowAccess(c, mgr, wfID); !ok {
 		return
 	}
 	if err := mgr.Pause(wfID); err != nil {
@@ -418,6 +458,9 @@ func (s *Server) handleSteerWorkflow(c *gin.Context) {
 	mgr, err := s.workflowSvc.ManagerForWorkflow(wfID)
 	if err != nil {
 		Fail(c, errs.Wrap(err, "workflow engine not available"))
+		return
+	}
+	if _, ok := s.authorizeWorkflowAccess(c, mgr, wfID); !ok {
 		return
 	}
 	res, err := mgr.Steer(c.Request.Context(), wfID, req)
@@ -457,17 +500,8 @@ func (s *Server) handleAnswerWorkflowInput(c *gin.Context) {
 		Fail(c, errs.Wrap(err, "workflow engine not available"))
 		return
 	}
-
-	// 若工作流来自 Web 会话且当前请求带有登录用户，校验提问归属权，防止跨用户代答。
-	if user := currentUser(c); user != nil {
-		if wf, gerr := mgr.GetWorkflow(wfID); gerr == nil && wf != nil && wf.Origin != nil &&
-			wf.Origin.ChannelType == "web" && wf.Origin.UserID != "" {
-			uidStr := strconv.FormatUint(uint64(user.ID), 10)
-			if wf.Origin.UserID != uidStr && wf.Origin.UserID != webChatID(user.ID) {
-				Fail(c, errs.Forbidden("workflow does not belong to current user"))
-				return
-			}
-		}
+	if _, ok := s.authorizeWorkflowAccess(c, mgr, wfID); !ok {
+		return
 	}
 
 	res, err := mgr.AnswerInput(wfID, req)
@@ -481,17 +515,6 @@ func (s *Server) handleAnswerWorkflowInput(c *gin.Context) {
 
 // handleRetryWorkflowNode 重试工作流中的指定节点。
 // POST /api/workflows/:wfId/nodes/:nodeId/retry
-//
-// @Summary      重试节点
-// @Description  重试指定工作流中失败的节点
-// @Tags         工作流
-// @Produce      json
-// @Param        wfId    path  string  true  "工作流 ID"
-// @Param        nodeId  path  string  true  "节点 ID"
-// @Success      200     {object}  Response
-// @Failure      500     {object}  Response
-// @Security     CookieAuth
-// @Router       /api/workflows/{wfId}/nodes/{nodeId}/retry [post]
 func (s *Server) handleRetryWorkflowNode(c *gin.Context) {
 	wfID := c.Param("wfId")
 	nodeID := c.Param("nodeId")
@@ -499,6 +522,9 @@ func (s *Server) handleRetryWorkflowNode(c *gin.Context) {
 	mgr, err := s.workflowSvc.ManagerForWorkflow(wfID)
 	if err != nil {
 		Fail(c, errs.Wrap(err, "workflow engine not available"))
+		return
+	}
+	if _, ok := s.authorizeWorkflowAccess(c, mgr, wfID); !ok {
 		return
 	}
 

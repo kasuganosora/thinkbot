@@ -208,3 +208,87 @@ func TestRegistry_SQLitePersistRestoreAndNoSecretPlaintext(t *testing.T) {
 		t.Fatalf("expected ErrAlreadyResolved on second resolve")
 	}
 }
+
+func TestRegistry_SetStoreCancelsOrphanedNonWorkflowQuestionsAndPreservesRegisteredAt(t *testing.T) {
+	db := openInteractionTestDB(t)
+	store, err := NewGORMStore(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now()
+	createdAt := now.Add(-2 * time.Minute)
+	rows := []dao.InteractionQuestionModel{
+		{
+			ID:           "q-orphan-choice",
+			BotID:        "bot-a",
+			ChatID:       "web:9",
+			Kind:         string(KindChoice),
+			QuestionJSON: `{"id":"q-orphan-choice","botId":"bot-a","chatId":"web:9","question":"pick?","kind":"choice"}`,
+			Status:       string(StatusPending),
+			ExpiresAt:    now.Add(10 * time.Minute),
+			CreatedAt:    createdAt,
+			UpdatedAt:    createdAt,
+		},
+		{
+			ID:           "q-orphan-secret",
+			BotID:        "bot-a",
+			ChatID:       "web:9",
+			Kind:         string(KindSecret),
+			QuestionJSON: `{"id":"q-orphan-secret","botId":"bot-a","chatId":"web:9","question":"key?","kind":"secret","secretName":"tok"}`,
+			Status:       string(StatusPending),
+			ExpiresAt:    now.Add(10 * time.Minute),
+			CreatedAt:    createdAt,
+			UpdatedAt:    createdAt,
+		},
+		{
+			ID:           "q-wf-backfill",
+			BotID:        "bot-a",
+			ChatID:       "web:9",
+			WorkflowID:   "wf-9",
+			NodeID:       "n1",
+			Kind:         string(KindWorkflowInput),
+			QuestionJSON: `{"id":"q-wf-backfill","botId":"bot-a","chatId":"web:9","workflowId":"wf-9","nodeId":"n1","question":"env?","kind":"workflow_input"}`,
+			Status:       string(StatusPending),
+			ExpiresAt:    now.Add(10 * time.Minute),
+			CreatedAt:    createdAt,
+			UpdatedAt:    createdAt,
+		},
+	}
+	for i := range rows {
+		if err := db.Create(&rows[i]).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	reg := NewRegistry()
+	restored, expired, err := reg.SetStore(store)
+	if err != nil {
+		t.Fatalf("SetStore: %v", err)
+	}
+	if restored != 1 || expired != 0 {
+		t.Fatalf("SetStore restored=%d expired=%d, want 1 and 0", restored, expired)
+	}
+
+	for _, id := range []string{"q-orphan-choice", "q-orphan-secret"} {
+		if _, err := reg.Lookup(id); err == nil {
+			t.Fatalf("expected orphaned question %s not to be restored in memory", id)
+		}
+		var row dao.InteractionQuestionModel
+		if err := db.First(&row, "id = ?", id).Error; err != nil {
+			t.Fatal(err)
+		}
+		if row.Status != string(StatusCancelled) {
+			t.Fatalf("expected orphaned question %s status=%s, want cancelled", id, row.Status)
+		}
+	}
+
+	wfQ, err := reg.Lookup("q-wf-backfill")
+	if err != nil {
+		t.Fatalf("Lookup restored workflow input: %v", err)
+	}
+	if wfQ.RegisteredAt != createdAt.Unix() {
+		t.Fatalf("RegisteredAt=%d, want %d", wfQ.RegisteredAt, createdAt.Unix())
+	}
+}
+

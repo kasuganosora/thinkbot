@@ -1,6 +1,7 @@
 package workflow
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strconv"
@@ -407,7 +408,7 @@ func controlToolDef(mgr *Manager) tools.ToolDef {
 		Tool: llm.Tool{
 			Name:         "task_control",
 			DeferredLoad: false, // 直接暴露工作流工具，避免被 deferred 加载队列排除导致 bot 永远搜不到
-			Description:  "Perform a control operation on a task. Supported actions: 1) retry - rerun a specific failed/skipped sub-task; 2) pause - gracefully pause a running task (lets in-flight nodes finish without starting new ones); 3) resume - continue a paused/failed/interrupted/terminated task from its unfinished nodes; 4) steer - update guidance and incrementally replan remaining work while keeping completed nodes; 5) terminate - cancel the whole task.\n\nIMPORTANT: NEVER call terminate while the task is in the analysis phase (status=analyzing). During analysis the workflow is waiting on model inference to decompose the requirement, so there is no progress output for a while (first-token latency on reasoning models can reach tens of seconds). This is normal, not a hang, and terminating here kills a workflow that would have succeeded. Wait until it reaches running (sub-tasks generated), and only consider terminate if a node is genuinely stuck. If the requirement itself was wrong, fix it and submit again instead of terminating.",
+			Description:  "Perform a control operation on a task. Supported actions: 1) retry - rerun a specific failed/skipped sub-task; 2) pause - gracefully pause a running task (lets in-flight nodes finish without starting new ones); 3) resume - continue a paused/failed/interrupted/terminated task from its unfinished nodes; 4) steer - update guidance and incrementally replan remaining work while keeping completed nodes; 5) answer - submit the user's answer (option IDs and/or free-text message) to a task in status=awaiting_input and resume execution; 6) terminate - cancel the whole task.\n\nIMPORTANT: NEVER call terminate while the task is in the analysis phase (status=analyzing). During analysis the workflow is waiting on model inference to decompose the requirement, so there is no progress output for a while (first-token latency on reasoning models can reach tens of seconds). This is normal, not a hang, and terminating here kills a workflow that would have succeeded. Wait until it reaches running (sub-tasks generated), and only consider terminate if a node is genuinely stuck. If the requirement itself was wrong, fix it and submit again instead of terminating.",
 			Parameters: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -417,8 +418,8 @@ func controlToolDef(mgr *Manager) tools.ToolDef {
 					},
 					"action": map[string]any{
 						"type":        "string",
-						"enum":        []string{"retry", "pause", "resume", "steer", "terminate"},
-						"description": "Action type: retry, pause, resume, steer, or terminate.",
+						"enum":        []string{"retry", "pause", "resume", "steer", "answer", "terminate"},
+						"description": "Action type: retry, pause, resume, steer, answer, or terminate.",
 					},
 					"nodeId": map[string]any{
 						"type":        "string",
@@ -426,7 +427,12 @@ func controlToolDef(mgr *Manager) tools.ToolDef {
 					},
 					"message": map[string]any{
 						"type":        "string",
-						"description": "New steering guidance for incremental replanning (required when action=steer).",
+						"description": "New steering guidance (required when action=steer) or the user's free-text reply (when action=answer).",
+					},
+					"selectedIds": map[string]any{
+						"type":        "array",
+						"items":       map[string]any{"type": "string"},
+						"description": "Selected option IDs from pendingInput.options when action=answer.",
 					},
 					"force": map[string]any{
 						"type":        "boolean",
@@ -445,17 +451,36 @@ func controlToolDef(mgr *Manager) tools.ToolDef {
 				nodeID, _ := m["nodeId"].(string)
 				message, _ := m["message"].(string)
 				force, _ := m["force"].(bool)
+				var selectedIDs []string
+				if rawSel, ok := m["selectedIds"].([]any); ok {
+					for _, item := range rawSel {
+						if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
+							selectedIDs = append(selectedIDs, strings.TrimSpace(s))
+						}
+					}
+				} else if strSel, ok := m["selectedIds"].([]string); ok {
+					for _, s := range strSel {
+						if strings.TrimSpace(s) != "" {
+							selectedIDs = append(selectedIDs, strings.TrimSpace(s))
+						}
+					}
+				}
 				if wfID == "" {
 					return nil, fmt.Errorf("taskId is required")
 				}
 				if action == "" {
 					return nil, fmt.Errorf("action is required")
 				}
-				return mgr.Control(ctx, wfID, ControlRequest{
-					Action:  ControlAction(action),
-					NodeID:  nodeID,
-					Message: message,
-					Force:   force,
+				var callCtx context.Context = context.Background()
+				if ctx != nil && ctx.Context != nil {
+					callCtx = ctx
+				}
+				return mgr.Control(callCtx, wfID, ControlRequest{
+					Action:      ControlAction(action),
+					NodeID:      nodeID,
+					Message:     message,
+					SelectedIDs: selectedIDs,
+					Force:       force,
 				})
 			}),
 		},

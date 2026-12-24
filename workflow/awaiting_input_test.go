@@ -263,3 +263,79 @@ func TestAwaitingInput_TerminateCancelsPendingInteraction(t *testing.T) {
 		t.Fatalf("expected pending interaction %s canceled and cleaned up after Terminate", qID)
 	}
 }
+
+func TestAwaitingInput_TaskControlAnswerAndQueue(t *testing.T) {
+	log := zap.NewNop().Sugar()
+	repo := NewRepository(nil, log)
+	exec := &mockExecutor{execResult: "done"}
+	mgr := NewManager(repo, nil, nil, nil, EngineConfig{ScheduleInterval: 5 * time.Millisecond}, log, nil)
+	mgr.executor = exec
+	defer mgr.Close()
+
+	wf := NewWorkflow("wf-await-ctrl", "Deploy & notify", []*DAGNode{
+		{ID: "n1", Name: "Step 1"},
+		{ID: "n2", Name: "Step 2"},
+	})
+	wf.Status = WorkflowAwaitingInput
+	wf.PendingInput = &WorkflowInputRequest{
+		QuestionID: "wfi_ctrl_q1",
+		NodeID:     "n1",
+		Question:   "Which region?",
+		Options:    []WorkflowInputOption{{ID: "o0", Label: "us-west"}, {ID: "o1", Label: "eu-central"}},
+	}
+	wf.PendingInputQueue = []*WorkflowInputRequest{{
+		QuestionID: "wfi_ctrl_q2",
+		NodeID:     "n2",
+		Question:   "Notify channel?",
+	}}
+	if err := wf.Compile(); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.Save(wf); err != nil {
+		t.Fatal(err)
+	}
+	mgr.registerPendingInput(context.Background(), wf)
+
+	ctrlTool := controlToolDef(mgr)
+
+	// Answer first queued question via task_control(action="answer") -> pops second question, stays awaiting_input.
+	_, err := ctrlTool.Tool.Execute(nil, map[string]any{
+		"taskId":      wf.ID,
+		"action":      "answer",
+		"selectedIds": []any{"o1"},
+		"message":     "prefer Frankfurt",
+	})
+	if err != nil {
+		t.Fatalf("task_control answer #1 failed: %v", err)
+	}
+	st1, err := mgr.GetStatus(wf.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st1.Status != WorkflowAwaitingInput || st1.PendingInput == nil || st1.PendingInput.QuestionID != "wfi_ctrl_q2" {
+		t.Fatalf("expected queued question wfi_ctrl_q2 promoted to PendingInput, got status=%s pending=%+v", st1.Status, st1.PendingInput)
+	}
+
+	// Answer second question via task_control(action="answer") -> resumes and completes workflow!
+	_, err = ctrlTool.Tool.Execute(nil, map[string]any{
+		"taskId":  wf.ID,
+		"action":  "answer",
+		"message": "#releases",
+	})
+	if err != nil {
+		t.Fatalf("task_control answer #2 failed: %v", err)
+	}
+	mgr.WaitDone(wf.ID)
+
+	finalWF, err := repo.Get(wf.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if finalWF.Status != WorkflowCompleted {
+		t.Fatalf("expected completed workflow after answering all queued inputs, got %s (err=%s)", finalWF.Status, finalWF.Error)
+	}
+	if len(finalWF.UserAnswers) != 2 {
+		t.Fatalf("expected 2 recorded UserAnswers, got %d", len(finalWF.UserAnswers))
+	}
+}
+

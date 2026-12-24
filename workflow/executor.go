@@ -545,9 +545,9 @@ func (e *Executor) reviewVerdictOnly(ctx context.Context, node *DAGNode, priorAn
 	if analysis == "" {
 		return nil, errs.Newf("node %q: no prior review analysis to derive a verdict from", node.ID)
 	}
-	// 取末尾片段：审查结论在后面，截开头会把最有价值的部分丢掉。
-	if len(analysis) > reviewVerdictOnlyMaxAnalysis {
-		analysis = analysis[len(analysis)-reviewVerdictOnlyMaxAnalysis:]
+	// 取末尾片段（按 rune 截断，避免切裂多字节 UTF-8 字符）：审查结论在后面，截开头会把最有价值的部分丢掉。
+	if runes := []rune(analysis); len(runes) > reviewVerdictOnlyMaxAnalysis {
+		analysis = string(runes[len(runes)-reviewVerdictOnlyMaxAnalysis:])
 	}
 
 	rc, hasRC := reviewCriteriaFromContext(ctx)
@@ -637,8 +637,8 @@ or
 Write "feedback", "note", and "notes" in Chinese (中文); keep JSON keys and IDs exact.`
 
 	tail := strings.TrimSpace(product)
-	if len(tail) > reviewVerdictOnlyMaxAnalysis {
-		tail = tail[len(tail)-reviewVerdictOnlyMaxAnalysis:]
+	if runes := []rune(tail); len(runes) > reviewVerdictOnlyMaxAnalysis {
+		tail = string(runes[len(runes)-reviewVerdictOnlyMaxAnalysis:])
 	}
 	var tb strings.Builder
 	fmt.Fprintf(&tb, "## Reviewed Task\n%s\n\n## Output Under Review (tail)\n%s\n\n%s\n\nOutput the corrected verdict JSON on a single line now.",

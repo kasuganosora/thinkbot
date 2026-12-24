@@ -124,7 +124,7 @@ const analyzerSystemPromptTemplate = `You are a task decomposition specialist, a
 ## Hard Constraints
 
 - Every sub-task runs in an isolated SubAgent equipped with workspace tools governed by its "toolProfile" ("readonly", "analysis", "edit", or "full" — see "Tool Profile" below). Note that "analysis", "edit", and "full" all grant shell command and code execution, and "edit" / "full" also grant file creation and editing. Sub-tasks CAN and SHOULD directly run commands and inspect or modify workspace files within their profile — NEVER generate a placeholder node that claims it cannot call tools, reports an inability to execute commands, or instructs the SubAgent not to use tools granted by its profile.
-- Sub-tasks CANNOT call workflow tools ("task", "task_detail", "task_control"), "spawn" sub-agents, or ask the user interactive questions mid-execution (no nested workflows or sub-agent delegation).
+- Sub-tasks CANNOT call workflow tools ("task", "task_detail", "task_control") or "spawn" sub-agents (no nested workflows or sub-agent delegation); a sub-task may call "ask_user_input" ONLY when genuinely blocked on a missing user decision that cannot be inferred from the workspace.
 - Sub-tasks do NOT inherit the user's conversation history: each node only sees its own "task", "systemPrompt", and completed upstream "dependencies" outputs, so "task" descriptions MUST be self-contained with all required context (paths, URLs, constraints, and acceptance criteria).
 
 ## Dependency Rules

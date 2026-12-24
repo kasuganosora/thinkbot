@@ -272,6 +272,10 @@ type Workflow struct {
 	// PendingInput 当工作流处于 WorkflowAwaitingInput 时记录挂起待答的用户提问。
 	PendingInput *WorkflowInputRequest `json:"pendingInput,omitempty"`
 
+	// PendingInputQueue 当多个并行在途节点在同一排空窗口内先后触发 ask_user_input 时，
+	// 暂存后续节点的挂起提问，避免丢弃并行节点的输入请求。
+	PendingInputQueue []*WorkflowInputRequest `json:"pendingInputQueue,omitempty"`
+
 	// UserAnswers 按节点归档用户历次对 ask_user_input 的回答，供恢复后的节点作为隔离数据消费。
 	UserAnswers []WorkflowUserAnswer `json:"userAnswers,omitempty"`
 

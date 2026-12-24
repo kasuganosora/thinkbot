@@ -1955,6 +1955,7 @@ func (s *BotService) StartBot(ctx context.Context, id string) error {
 	oldBot := s.botInstances[id]
 	oldSlot := s.llmSlots[id]
 	oldCancel := s.cancelFuncs[id]
+	oldClose := s.closeFuncs[id]
 	s.handoff[id] = oldBot
 	attempt := s.reserveBotStartLocked(ctx, id)
 	ctx = attempt.ctx
@@ -2467,8 +2468,9 @@ func (s *BotService) StartBot(ctx context.Context, id string) error {
 		s.logger.Warnw("failed to register subagent tools", "err", err)
 	}
 
-	// 注册子代理清理回调，Bot 停止时释放 goroutine 和 LLM 连接
+	// 注册子代理与工作流引擎清理回调，Bot 停止或启动失败回滚时释放监听器、goroutine 和 LLM 连接
 	wfCleanup := func() {
+		wfMgr.Close()
 		wfSaMgr.CloseAll()
 		saMgr.CloseAll()
 	}
@@ -2585,7 +2587,7 @@ func (s *BotService) StartBot(ctx context.Context, id string) error {
 
 	// HITL 续跑锚点存储：默认接入主库（自动迁移 deferred_approvals 表）。
 	// 为 nil 时不持久化（仅记日志），不影响默认路径（默认无 ApprovalHandler）。
-	if hitlStore, herr := stages.NewDeferredApprovalStore(s.db); herr != nil {
+	if hitlStore, herr := s.HITLStore(); herr != nil {
 		s.logger.Warnw("hitl: init deferred approval store failed", "err", herr)
 	} else {
 		llmStage.SetDeferredApprovalStore(hitlStore)
@@ -4047,10 +4049,7 @@ func (s *BotService) StartBot(ctx context.Context, id string) error {
 				return res, err
 			})
 			s.cancelFuncs[id] = botCancel
-			s.closeFuncs[id] = func() {
-				wfMgr.Close()
-				wfCleanup()
-			}
+			s.closeFuncs[id] = wfCleanup
 			if dreamBundle != nil {
 				s.dreamingBundles[id] = dreamBundle
 			}
@@ -4084,6 +4083,9 @@ func (s *BotService) StartBot(ctx context.Context, id string) error {
 	oldStopped = true
 	if oldCancel != nil {
 		oldCancel()
+	}
+	if oldClose != nil {
+		oldClose()
 	}
 	if oldBot != nil {
 		oldBot.Stop()

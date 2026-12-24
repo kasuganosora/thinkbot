@@ -57,18 +57,23 @@ func ParseToolArguments(raw string) (any, error) {
 
 	val, err := decodeStrictJSON(trimmed)
 	if err == nil {
+		if val == nil {
+			return map[string]any{}, nil
+		}
 		// Safe repair #3: double-encoded JSON object passed as a JSON string.
 		if s, ok := val.(string); ok {
 			inner := strings.TrimSpace(s)
+			if inner == "" {
+				return map[string]any{}, nil
+			}
 			if strings.HasPrefix(inner, "{") {
 				obj, ierr := decodeStrictJSON(inner)
 				if ierr == nil {
 					if m, ok := obj.(map[string]any); ok {
 						return m, nil
 					}
-				} else if errors.Is(ierr, errDuplicateJSONKey) {
-					return nil, ierr
 				}
+				return nil, ierr
 			}
 		}
 		return val, nil

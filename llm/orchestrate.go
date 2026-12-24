@@ -777,23 +777,57 @@ func OrchestrateStream(ctx context.Context, prov Provider, cfg *OrchestrateConfi
 				stepRepCollapsed = false            // 仅记录一次截断，避免日志风暴
 				stepEmitted := false
 				retrySchema := false
+				inBandFatal := false
+				prevFinishReason := lastFinishReason
+				prevRawFinishReason := lastRawFinishReason
+
+				// 在首包实际内容/工具调用产出前暂存生命周期包（StartPart / StartStepPart / 空 FinishStepPart）：
+				// 若首轮触发 1-shot schema 降级重试则直接丢弃暂存包，避免向消费方泄漏重复生命周期事件；
+				// 一旦确认产出内容或需透传真实错误，按原序刷出。
+				canRetrySchema := !schemaStripped && compat.RetryOmitUnsupportedSchema && len(baseTools) > 0
+				var bufferedPreParts []StreamPart
+				flushPreParts := func() bool {
+					for _, bp := range bufferedPreParts {
+						if !send(bp) {
+							bufferedPreParts = nil
+							return false
+						}
+					}
+					bufferedPreParts = nil
+					return true
+				}
 
 				for part := range provSR.Stream {
-					if retrySchema {
-						// 排空原失败流避免 provider goroutine 阻塞，绝不向外转发该次失败片段。
+					if retrySchema || inBandFatal {
+						// 排空原失败流避免 provider goroutine 阻塞，绝不向外转发残余片段或执行半截工具。
 						continue
 					}
 					switch p := part.(type) {
 					case *ErrorPart:
-						if !stepEmitted && !schemaStripped && compat.RetryOmitUnsupportedSchema && len(baseTools) > 0 && IsToolSchemaRejectedError(p.Error) {
+						if !stepEmitted && canRetrySchema && IsToolSchemaRejectedError(p.Error) {
 							schemaStripped = true
 							retrySchema = true
+							bufferedPreParts = nil
+							lastFinishReason = prevFinishReason
+							lastRawFinishReason = prevRawFinishReason
+							stepUsage = Usage{}
+							stepResponse = ResponseMetadata{}
 							if logger := traceid.L(ctx); logger != nil {
 								logger.Warnw("tool schema rejected in stream step, retrying once with validation keywords stripped",
 									"provider", prov.Name(), "model", modelIDForParams(params), "step", step)
 							}
 							continue
 						}
+						// 非 schema 重试的流内错误属于致命终止：刷出前置生命周期包后转发 ErrorPart，
+						// 置 streamFatal=true 并排空底层流，绝不在错误后继续执行工具或追加伪造 StepResult。
+						if !flushPreParts() {
+							streamFatal = true
+							break
+						}
+						send(part)
+						streamFatal = true
+						inBandFatal = true
+						continue
 					case *TextDeltaPart:
 						// 重复退化检测：增量检查，触发后丢弃本次及后续 delta，
 						// 不再累积、不再透传给消费方（subagent/llmroute 等）。
@@ -847,12 +881,24 @@ func OrchestrateStream(ctx context.Context, prov Provider, cfg *OrchestrateConfi
 						continue
 					}
 
+					if !stepEmitted && canRetrySchema {
+						bufferedPreParts = append(bufferedPreParts, part)
+						continue
+					}
+					if len(bufferedPreParts) > 0 {
+						if !flushPreParts() {
+							break
+						}
+					}
 					if !send(part) {
 						break
 					}
 				}
 				if retrySchema {
 					continue
+				}
+				if !streamFatal && len(bufferedPreParts) > 0 {
+					_ = flushPreParts()
 				}
 				break
 			}
@@ -1283,10 +1329,12 @@ func buildStepMessages(text, reasoning string, reasoningMeta map[string]any, too
 	}
 	for _, tc := range toolCalls {
 		// LLM 可能把从记忆/工具结果里读到的明文直接写进参数，回灌前统一遮蔽。
-		// 参数解析失败时 tc.Input 为 nil；回灌为 {} 避免下一轮向 OpenAI/Grok 发送 "null"
-		// 或向 Anthropic 省略 tool_use.input 导致 HTTP 400。
+		// 无参调用或参数解析失败时 tc.Input 可能为 nil 或 typed-nil map；统一回灌为 {}
+		// 避免下一轮向 OpenAI/Grok 发送 "null" 或向 Anthropic 省略 tool_use.input 导致 HTTP 400。
 		replayInput := tc.Input
-		if replayInput == nil && tc.ArgsParseError != "" {
+		if replayInput == nil {
+			replayInput = map[string]any{}
+		} else if m, ok := replayInput.(map[string]any); ok && m == nil {
 			replayInput = map[string]any{}
 		}
 		assistantParts = append(assistantParts, ToolCallPart{

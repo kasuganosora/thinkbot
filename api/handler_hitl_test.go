@@ -208,3 +208,73 @@ func TestHITLApprovalsAPI_OwnershipVaultRedactionAndConcurrentResolve(t *testing
 			dispatchCalls.Load(), approvedMatch.Load())
 	}
 }
+
+func TestHITLApprovalsAPI_BlocksCrossChannelUserIDCollision(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	dbPath := filepath.Join(t.TempDir(), "hitl_collision.db")
+	db, err := gorm.Open(sqlite.Open(dbPath+"?_busy_timeout=5000"), &gorm.Config{Logger: gormlogger.Discard})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := dao.Migrate(db); err != nil {
+		t.Fatal(err)
+	}
+
+	store, err := stages.NewDeferredApprovalStore(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tgMsgJSON, _ := json.Marshal(core.Message{
+		ID:      "msg-tg-1",
+		BotID:   "bot-hitl",
+		Source:  "telegram",
+		Channel: "tg:-10099",
+		UserID:  "10",
+		Text:    "run dangerous tool",
+	})
+	if err := store.Persist(context.Background(), &stages.DeferredApproval{
+		ApprovalID:  "apv-tg-collision",
+		BotID:       "bot-hitl",
+		MessageID:   "msg-tg-1",
+		Channel:     "tg:-10099",
+		UserID:      "10",
+		ToolName:    "exec_shell",
+		InputJSON:   `{"cmd":"rm -rf /tmp/x"}`,
+		MessageJSON: string(tgMsgJSON),
+		Decision:    "deferred",
+		Status:      "pending",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := &Server{
+		botSvc: &BotService{db: db, hitlStore: store},
+		logger: zap.NewNop().Sugar(),
+	}
+	r := gin.New()
+	r.Use(func(c *gin.Context) {
+		c.Set(ContextKeyUser, &dao.User{ID: 10, Username: "alice"})
+		c.Next()
+	})
+	r.GET("/api/approvals/pending", srv.handleListPendingApprovals)
+	r.POST("/api/approvals/:approvalId/resolve", srv.handleResolveApproval)
+
+	wList := httptest.NewRecorder()
+	r.ServeHTTP(wList, httptest.NewRequest(http.MethodGet, "/api/approvals/pending?botId=bot-hitl", nil))
+	if wList.Code != http.StatusOK || !strings.Contains(wList.Body.String(), `"total":0`) {
+		t.Fatalf("expected unbound Web user 10 to see 0 approvals, got status=%d body=%s", wList.Code, wList.Body.String())
+	}
+
+	wResolve := httptest.NewRecorder()
+	reqResolve := httptest.NewRequest(http.MethodPost, "/api/approvals/apv-tg-collision/resolve",
+		bytes.NewBufferString(`{"decision":"approved"}`))
+	reqResolve.Header.Set("Content-Type", "application/json")
+	r.ServeHTTP(wResolve, reqResolve)
+	if wResolve.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 Forbidden on cross-channel UserID collision, got status=%d body=%s",
+			wResolve.Code, wResolve.Body.String())
+	}
+}
+

@@ -297,7 +297,11 @@ func (p *StatsRecordingProvider) wrapStream(ctx context.Context, params Generate
 			if fp, ok := part.(*FinishPart); ok {
 				totalUsage = fp.TotalUsage
 			}
-			wrapped <- part
+			select {
+			case wrapped <- part:
+			case <-ctx.Done():
+				return
+			}
 		}
 		if totalUsage.TotalTokens > 0 {
 			p.record(ctx, params, &GenerateResult{Usage: totalUsage})

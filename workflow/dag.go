@@ -498,7 +498,7 @@ func (wf *Workflow) ReplaceNodeWithSubgraph(oldID string, sub []*DAGNode) error 
 		}
 	}
 
-	// 6. 从 Nodes 移除 old，插入 renamed。
+	// 6. 从 Nodes 移除 old，插入 renamed，并同步把 GoalMode Feedback 边中的 oldID 重映射为子图叶子。
 	newNodes := make([]*DAGNode, 0, len(wf.Nodes)+len(renamed))
 	for _, n := range wf.Nodes {
 		if n.ID == oldID {
@@ -507,6 +507,37 @@ func (wf *Workflow) ReplaceNodeWithSubgraph(oldID string, sub []*DAGNode) error 
 		newNodes = append(newNodes, n)
 	}
 	newNodes = append(newNodes, renamed...)
+	for _, n := range newNodes {
+		if len(n.Feedback) == 0 {
+			continue
+		}
+		remapped := false
+		seen := make(map[string]struct{}, len(n.Feedback)+len(leaves))
+		nextFB := make([]string, 0, len(n.Feedback)+len(leaves))
+		for _, fid := range n.Feedback {
+			if fid == oldID {
+				remapped = true
+				for _, leaf := range leaves {
+					if _, dup := seen[leaf]; !dup {
+						seen[leaf] = struct{}{}
+						nextFB = append(nextFB, leaf)
+					}
+				}
+				continue
+			}
+			if mapped, ok := idMap[fid]; ok {
+				remapped = true
+				fid = mapped
+			}
+			if _, dup := seen[fid]; !dup {
+				seen[fid] = struct{}{}
+				nextFB = append(nextFB, fid)
+			}
+		}
+		if remapped {
+			n.Feedback = nextFB
+		}
+	}
 	wf.Nodes = newNodes
 
 	// 7. 校验 + 重建索引 + 重编译（刷新调度缓存）。
