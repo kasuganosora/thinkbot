@@ -181,6 +181,36 @@ func TestParseToolArguments(t *testing.T) {
 			wantErr: true,
 		},
 		{
+			name:    "reject_double_encoded_array",
+			raw:     `"[1,2]"`,
+			wantErr: true,
+		},
+		{
+			name:    "reject_double_encoded_empty_array",
+			raw:     `"[]"`,
+			wantErr: true,
+		},
+		{
+			name:    "reject_double_encoded_number",
+			raw:     `"42"`,
+			wantErr: true,
+		},
+		{
+			name:    "reject_double_encoded_bool",
+			raw:     `"true"`,
+			wantErr: true,
+		},
+		{
+			name:    "reject_double_encoded_string",
+			raw:     `"\"hello\""`,
+			wantErr: true,
+		},
+		{
+			name:    "reject_double_encoded_null",
+			raw:     `"null"`,
+			wantErr: true,
+		},
+		{
 			name:    "reject_trailing_junk",
 			raw:     `{"a": 1} {"b": 2}`,
 			wantErr: true,

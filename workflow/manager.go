@@ -46,12 +46,12 @@ type runningInstance struct {
 
 // Manager 管理所有工作流实例。
 type Manager struct {
-	repo     *Repository
-	analyzer *Analyzer
-	executor NodeExecutor // node runner; tests may substitute a fake
-	ec       EngineConfig
-	tracer   trace.Tracer
-	tp       trace.TracerProvider
+	repo       *Repository
+	analyzer   *Analyzer
+	executor   NodeExecutor // node runner; tests may substitute a fake
+	ec         EngineConfig
+	tracer     trace.Tracer
+	tp         trace.TracerProvider
 	logger     *zap.SugaredLogger
 	emitter    *outbound.EventEmitter // 可为 nil（NoOp 模式）
 	eventStore EventStore             // 工作流持久化事件存储（始终非 nil；db==nil 时退化为内存实现）
@@ -693,17 +693,13 @@ func (m *Manager) RecoverForBot(ctx context.Context, botID string) (*RecoveryRes
 	})
 }
 
-// RecoverExcludingBots 恢复未归属任何在线 Bot（wf.BotID 为空或不在 exclude 中）的非终态工作流，
-// 防止多 Bot 环境下兜底恢复再次扫描并抢跑已被在线 Bot 引擎接管的工作流。
+// RecoverExcludingBots 仅恢复 BotID 为空的历史工作流。
+// 已归属某个 Bot 的工作流必须由该 Bot 自己的引擎恢复，避免跑进其他 Bot 的工作区。
+// exclude 保留给调用方传入当前在线 Bot 集合，便于日志与后续扩展；过滤本身只看空 BotID。
 func (m *Manager) RecoverExcludingBots(ctx context.Context, exclude map[string]bool) (*RecoveryResult, error) {
+	_ = exclude
 	return m.recoverWithFilter(ctx, "unowned", func(wf *Workflow) bool {
-		if wf == nil {
-			return false
-		}
-		if wf.BotID == "" || len(exclude) == 0 {
-			return true
-		}
-		return !exclude[wf.BotID]
+		return wf != nil && wf.BotID == ""
 	})
 }
 
@@ -752,9 +748,34 @@ func (m *Manager) SweepStaleForBot(ctx context.Context, botID string) {
 	if awaiting, aerr := m.repo.FindByStatus(WorkflowAwaitingInput); aerr == nil && len(awaiting) > 0 {
 		wfs = append(wfs, awaiting...)
 	}
+	m.sweepStaleWorkflows(wfs, func(wf *Workflow) bool {
+		return botID == "" || wf.BotID == botID
+	})
+}
+
+// SweepStaleUnownedOrOffline 扫描空 BotID 以及归属当前未在线 Bot 的卡死工作流。
+// 强制失败只更新工作流状态，不在其他 Bot 的工作区里续跑，因此可以由兜底引擎执行。
+func (m *Manager) SweepStaleUnownedOrOffline(ctx context.Context, online map[string]bool) {
+	wfs, err := m.repo.FindNonTerminal()
+	if err != nil {
+		m.logger.Warnw("stuck-watchdog: failed to list workflows", "error", err)
+		return
+	}
+	if awaiting, aerr := m.repo.FindByStatus(WorkflowAwaitingInput); aerr == nil && len(awaiting) > 0 {
+		wfs = append(wfs, awaiting...)
+	}
+	m.sweepStaleWorkflows(wfs, func(wf *Workflow) bool {
+		if wf.BotID == "" {
+			return true
+		}
+		return online == nil || !online[wf.BotID]
+	})
+}
+
+func (m *Manager) sweepStaleWorkflows(wfs []*Workflow, match func(*Workflow) bool) {
 	now := time.Now()
 	for _, wf := range wfs {
-		if botID != "" && wf.BotID != botID {
+		if wf == nil || (match != nil && !match(wf)) {
 			continue
 		}
 		// 配额暂停窗口内：不按「无进展」判死。工作流在等上游配额恢复，
@@ -846,6 +867,30 @@ func (m *Manager) ResumeQuotaInterrupted(ctx context.Context) {
 
 // ResumeQuotaInterruptedForBot 扫描并续跑归属指定 botID（为空时全部）的配额到期工作流。
 func (m *Manager) ResumeQuotaInterruptedForBot(ctx context.Context, botID string) {
+	m.resumeQuotaInterruptedMatching(func(wf *Workflow) bool {
+		return botID == "" || wf.BotID == botID
+	}, true)
+}
+
+// ResumeQuotaInterruptedEmptyBotID 仅续跑 BotID 为空的历史配额工作流，供兜底引擎处理。
+func (m *Manager) ResumeQuotaInterruptedEmptyBotID(ctx context.Context) {
+	m.resumeQuotaInterruptedMatching(func(wf *Workflow) bool {
+		return wf.BotID == ""
+	}, true)
+}
+
+// HeartbeatQuotaInterruptedOffline 为归属未在线 Bot 的配额工作流投喂心跳，但不在其他
+// Bot 引擎上续跑，避免工作流进入错误的工作区。所属 Bot 重新上线后再由该引擎拉起。
+func (m *Manager) HeartbeatQuotaInterruptedOffline(ctx context.Context, online map[string]bool) {
+	m.resumeQuotaInterruptedMatching(func(wf *Workflow) bool {
+		if wf.BotID == "" {
+			return false
+		}
+		return online == nil || !online[wf.BotID]
+	}, false)
+}
+
+func (m *Manager) resumeQuotaInterruptedMatching(match func(*Workflow) bool, resumeDue bool) {
 	wfs, err := m.repo.FindNonTerminal()
 	if err != nil {
 		m.logger.Warnw("quota-watchdog: failed to list workflows", "error", err)
@@ -853,7 +898,7 @@ func (m *Manager) ResumeQuotaInterruptedForBot(ctx context.Context, botID string
 	}
 	now := time.Now()
 	for _, wf := range wfs {
-		if botID != "" && wf.BotID != botID {
+		if wf == nil || (match != nil && !match(wf)) {
 			continue
 		}
 		if wf.Status != WorkflowInterrupted {
@@ -868,6 +913,11 @@ func (m *Manager) ResumeQuotaInterruptedForBot(ctx context.Context, botID string
 			// 仅刷新 UpdatedAt，不改动任何业务状态。否则一旦越过 QuotaResumeAt，
 			// SweepStale 的 now.Before 保护失效，而 UpdatedAt 仍是几小时前的旧值，
 			// age 远超 interruptedStaleMaxAge=30min，工作流会被误判为卡死丢弃产物。
+			m.feedQuotaWatchdog(wf)
+			continue
+		}
+		if !resumeDue {
+			// 所属 Bot 未在线：到期后继续心跳，等待该 Bot 引擎接管，绝不跨引擎续跑。
 			m.feedQuotaWatchdog(wf)
 			continue
 		}
@@ -1081,21 +1131,30 @@ func (m *Manager) recoverWithFilter(ctx context.Context, scopeLabel string, matc
 	for _, wf := range workflows {
 		result.WorkflowIDs = append(result.WorkflowIDs, wf.ID)
 
-		// 跳过正在运行中的工作流（可能是 Recover 被重复调用）
-		m.mu.RLock()
-		_, isRunning := m.running[wf.ID]
-		m.mu.RUnlock()
-		if isRunning {
-			m.logger.Infow("workflow already running, skipping recovery",
-				"workflow_id", wf.ID)
-			continue
-		}
-
 		// 配额暂停窗口内：留给配额续跑看门狗到点再拉起。
 		if wf.Status == WorkflowInterrupted && wf.QuotaResumeAt != nil && time.Now().Before(*wf.QuotaResumeAt) {
 			m.logger.Infow("crash recovery: leaving quota-parked workflow for watchdog",
 				"workflow_id", wf.ID, "resume_at", wf.QuotaResumeAt.Format(time.RFC3339))
 			continue
+		}
+
+		// 先占位再恢复，避免 Bot 启动恢复与进程级 Recover 并发拉起同一条工作流。
+		m.mu.Lock()
+		if _, isRunning := m.running[wf.ID]; isRunning {
+			m.mu.Unlock()
+			m.logger.Infow("workflow already running, skipping recovery",
+				"workflow_id", wf.ID)
+			continue
+		}
+		claim := &runningInstance{}
+		m.running[wf.ID] = claim
+		m.mu.Unlock()
+		releaseClaim := func() {
+			m.mu.Lock()
+			if cur, ok := m.running[wf.ID]; ok && cur == claim {
+				delete(m.running, wf.ID)
+			}
+			m.mu.Unlock()
 		}
 
 		// 标记为 interrupted（恢复前的中间态）
@@ -1165,6 +1224,7 @@ func (m *Manager) recoverWithFilter(ctx context.Context, scopeLabel string, matc
 				_ = m.repo.Save(wf)
 				m.metrics.Failed.Add(1)
 				result.Failed++
+				releaseClaim()
 				continue
 			}
 		}
@@ -1191,6 +1251,7 @@ func (m *Manager) recoverWithFilter(ctx context.Context, scopeLabel string, matc
 			m.logger.Errorw("failed to save recovered workflow",
 				"workflow_id", wf.ID, "error", err)
 			result.Failed++
+			releaseClaim()
 			continue
 		}
 

@@ -11,7 +11,7 @@ const (
 	maxAcceptanceCriteria = 8
 
 	// maxCriteriaCorrectionRetries 仅存在覆盖缺口或引用缺陷（无 unmet_criterion）时，
-	// 轻量无工具补证修正的最大重试次数（对齐 NOCA MAX_ASSESSMENT_CORRECTIONS = 2）。
+	// 轻量无工具补证修正的最大重试次数。
 	maxCriteriaCorrectionRetries = 2
 )
 

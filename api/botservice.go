@@ -4093,6 +4093,16 @@ func (s *BotService) StartBot(ctx context.Context, id string) error {
 	}
 	s.logger.Infow("bot started", "bot_id", id, "channels", len(allChannels))
 
+	// 该 Bot 上线后接管自己名下尚未结束的工作流。进程启动时的 Recover 只恢复
+	// 当时已在线的 Bot 与空 BotID 历史记录，避免把停机 Bot 的工作流派到其他引擎。
+	if wfMgr := s.WorkflowEngineExact(id); wfMgr != nil {
+		go func(botID string, mgr *workflow.Manager) {
+			if _, err := mgr.RecoverForBot(context.Background(), botID); err != nil {
+				s.logger.Warnw("workflow recovery failed after bot start", "bot_id", botID, "err", err)
+			}
+		}(id, wfMgr)
+	}
+
 	return nil
 }
 

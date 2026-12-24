@@ -66,7 +66,7 @@ func BotStoreFile(botID string) string {
 }
 
 // chmodNonSymlink 在路径存在且非符号链接时收紧其权限。
-// 对齐 NOCA private_unix.go 思路：绝不跟随符号链接修改外部文件权限。
+// 绝不跟随符号链接修改外部文件权限。
 func chmodNonSymlink(path string, mode os.FileMode) error {
 	info, err := os.Lstat(path)
 	if err != nil {

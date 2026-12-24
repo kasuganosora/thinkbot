@@ -134,7 +134,7 @@ func (s *Server) handleListPendingApprovals(c *gin.Context) {
 			UserID:     rec.UserID,
 			ToolName:   rec.ToolName,
 			ToolCallID: rec.ToolCallID,
-			Input:      vault.Redact(rec.InputJSON),
+			Input:      redactApprovalInputJSON(vault, rec.InputJSON),
 			Decision:   rec.Decision,
 			Reason:     vault.Redact(rec.Reason),
 			Status:     rec.Status,
@@ -223,4 +223,24 @@ func (s *Server) handleResolveApproval(c *gin.Context) {
 		"decision":   req.Decision,
 		"status":     "resolved",
 	})
+}
+
+// redactApprovalInputJSON redacts secrets in stored tool-call JSON. Structured
+// parse-then-redact is required so JSON-escaped values (quotes, \u0026, etc.)
+// cannot slip past plain string matching.
+func redactApprovalInputJSON(vault *secret.Vault, raw string) string {
+	if vault == nil || raw == "" {
+		return raw
+	}
+	if !vault.HasValues() {
+		return raw
+	}
+	var generic any
+	if err := json.Unmarshal([]byte(raw), &generic); err == nil {
+		redacted := vault.RedactValue(generic)
+		if encoded, merr := json.Marshal(redacted); merr == nil {
+			return string(encoded)
+		}
+	}
+	return vault.Redact(raw)
 }

@@ -10,7 +10,7 @@ import (
 // ============================================================================
 // 结构化紧凑上游账本（Compact Upstream Ledger）
 //
-// 参考 NOCA ledger.py 的分层预算思路（EVIDENCE=2000 / BRIEF=240 / TAIL=3）：
+// 分层预算：直接/传递依赖摘录上限 2000 rune，非依赖节点摘要 240 rune：
 //   1. 为每个已结束的其它节点生成紧凑单行元数据头（id、name、status、outcome/reason、writes），
 //      使下游节点无需展开长文即可快速把握上游状态、降级原因与已修改路径；
 //   2. 按 DAG 传递依赖（BFS）分级分配正文摘录额度：
@@ -140,6 +140,40 @@ func formatLedgerHeader(n *DAGNode, tier ledgerTier) string {
 	}
 
 	return fmt.Sprintf("- %s [%s]", label, strings.Join(meta, ", "))
+}
+
+// ledgerReadNodeOutputOffset maps a truncated excerpt position onto the rune
+// offset that ReadNodeOutput uses when paging sanitizeFeedback(node.Result).
+func ledgerReadNodeOutputOffset(n *DAGNode, excerpt string, shownPayload int) int {
+	if n == nil || shownPayload <= 0 {
+		return 0
+	}
+	pageText := sanitizeFeedback(n.Result).Cleaned
+	if pageText == "" {
+		return 0
+	}
+	excerptResult := sanitizeFeedback(strings.TrimSpace(n.Result)).Cleaned
+	prefixRunes := 0
+	if excerptResult != "" && strings.HasSuffix(excerpt, excerptResult) {
+		prefixRunes = utf8.RuneCountInString(excerpt) - utf8.RuneCountInString(excerptResult)
+	} else if excerpt != excerptResult {
+		return 0
+	}
+	shownResult := shownPayload - prefixRunes
+	if shownResult < 0 {
+		shownResult = 0
+	}
+	// Excerpt trims surrounding whitespace; ReadNodeOutput pages the untrimmed
+	// sanitized Result, so shift by any leading runes that TrimSpace removed.
+	if pageText != excerptResult {
+		lead := utf8.RuneCountInString(pageText) - utf8.RuneCountInString(strings.TrimLeft(pageText, " \t\n\r"))
+		shownResult += lead
+	}
+	pageRunes := utf8.RuneCountInString(pageText)
+	if shownResult > pageRunes {
+		shownResult = pageRunes
+	}
+	return shownResult
 }
 
 func buildLedgerExcerpt(n *DAGNode) string {
@@ -334,8 +368,12 @@ func buildUpstreamLedger(wf *Workflow, node *DAGNode) string {
 			if shownPayload < 0 {
 				shownPayload = 0
 			}
+			// read_node_output pages node.Result, not the ledger excerpt. When the
+			// excerpt starts with an "error: ..." prefix, the continuation offset
+			// must skip that prefix so paging resumes at the unread Result rune.
+			pageOffset := ledgerReadNodeOutputOffset(it.node, it.excerpt, shownPayload)
 			candHint := fmt.Sprintf("  (truncated: %d/%d runes; call read_node_output with nodeId=%q offset=%d)\n",
-				shownPayload, totalRunes, it.node.ID, shownPayload)
+				shownPayload, totalRunes, it.node.ID, pageOffset)
 			if lineRunes+fenceOverhead+utf8.RuneCountInString(shown)+utf8.RuneCountInString(candHint) <= avail {
 				hint = candHint
 			}

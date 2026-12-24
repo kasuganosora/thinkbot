@@ -202,7 +202,8 @@ func (ws *WorkflowService) Recover(ctx context.Context) (*workflow.RecoveryResul
 				}
 				mergeRecoveryResult(combined, res)
 			}
-			// 兜底：仅恢复无 BotID 或所属 Bot 未在线的存量工作流，绝不跨引擎重复恢复在线 Bot 工作流。
+			// 兜底：只恢复无 BotID 的历史工作流。所属 Bot 未在线的工作流留待该 Bot
+			// 引擎启动后再 RecoverForBot，避免跑进其他 Bot 的工作区。
 			if anyMgr != nil {
 				if res, err := anyMgr.RecoverExcludingBots(ctx, onlineBots); err == nil {
 					mergeRecoveryResult(combined, res)
@@ -241,24 +242,42 @@ func (ws *WorkflowService) StartSweeper(ctx context.Context) {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				if ws.botSvc != nil {
-					engines := ws.botSvc.AllWorkflowEngines()
-					if len(engines) > 0 {
-						for botID, mgr := range engines {
-							mgr.SweepStaleForBot(ctx, botID)
-						}
-						continue
-					}
-				}
-				mgr, err := ws.Manager()
-				if err != nil {
-					// 引擎尚未初始化（未配置 LLM），下一轮再试。
-					continue
-				}
-				mgr.SweepStale(ctx)
+				ws.sweepOnce(ctx)
 			}
 		}
 	}()
+}
+
+// sweepOnce 执行一轮卡死扫描。在线 Bot 只扫自己的工作流；随后由兜底引擎
+// 处理空 BotID 与当前未在线 Bot 的存量工作流（强制失败只改库状态，可安全跨引擎）。
+func (ws *WorkflowService) sweepOnce(ctx context.Context) {
+	if ws.botSvc != nil {
+		engines := ws.botSvc.AllWorkflowEngines()
+		if len(engines) > 0 {
+			online := make(map[string]bool, len(engines))
+			var fallback *workflow.Manager
+			for botID, mgr := range engines {
+				online[botID] = true
+				if mgr == nil {
+					continue
+				}
+				if fallback == nil {
+					fallback = mgr
+				}
+				mgr.SweepStaleForBot(ctx, botID)
+			}
+			if fallback != nil {
+				fallback.SweepStaleUnownedOrOffline(ctx, online)
+			}
+			return
+		}
+	}
+	mgr, err := ws.Manager()
+	if err != nil {
+		// 引擎尚未初始化（未配置 LLM），下一轮再试。
+		return
+	}
+	mgr.SweepStale(ctx)
 }
 
 // StartQuotaWatch 启动配额续跑看门狗（进程级）。按在线 Bot 引擎分派续跑，
@@ -273,22 +292,41 @@ func (ws *WorkflowService) StartQuotaWatch(ctx context.Context) {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				if ws.botSvc != nil {
-					engines := ws.botSvc.AllWorkflowEngines()
-					if len(engines) > 0 {
-						for botID, mgr := range engines {
-							mgr.ResumeQuotaInterruptedForBot(ctx, botID)
-						}
-						continue
-					}
-				}
-				mgr, err := ws.Manager()
-				if err != nil {
-					// 引擎尚未初始化（未配置 LLM），下一轮再试。
-					continue
-				}
-				mgr.ResumeQuotaInterrupted(ctx)
+				ws.quotaWatchOnce(ctx)
 			}
 		}
 	}()
+}
+
+// quotaWatchOnce 执行一轮配额续跑。在线 Bot 只续跑自己的工作流；空 BotID
+// 交给兜底引擎；未在线 Bot 的工作流只心跳、不跨引擎续跑。
+func (ws *WorkflowService) quotaWatchOnce(ctx context.Context) {
+	if ws.botSvc != nil {
+		engines := ws.botSvc.AllWorkflowEngines()
+		if len(engines) > 0 {
+			online := make(map[string]bool, len(engines))
+			var fallback *workflow.Manager
+			for botID, mgr := range engines {
+				online[botID] = true
+				if mgr == nil {
+					continue
+				}
+				if fallback == nil {
+					fallback = mgr
+				}
+				mgr.ResumeQuotaInterruptedForBot(ctx, botID)
+			}
+			if fallback != nil {
+				fallback.ResumeQuotaInterruptedEmptyBotID(ctx)
+				fallback.HeartbeatQuotaInterruptedOffline(ctx, online)
+			}
+			return
+		}
+	}
+	mgr, err := ws.Manager()
+	if err != nil {
+		// 引擎尚未初始化（未配置 LLM），下一轮再试。
+		return
+	}
+	mgr.ResumeQuotaInterrupted(ctx)
 }

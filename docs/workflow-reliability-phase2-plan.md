@@ -1,7 +1,7 @@
-# thinkbot × NOCA 第二阶段优化详细实施方案（已复核修正版 · Batch 1–3 / PR 9–17）
+# thinkbot 工作流稳定性与交互控制第二阶段实施方案（已复核修正版 · Batch 1–3 / PR 9–17）
 
-> **基线**：`feat/noca-optimizations` @ `de95a2f`（已完成第一阶段 PR 1–8 及 `Manager.Terminate` 竞态修复）
-> **参考来源**：`NVIDIA/NOCA` `v0.0.2`（`0807956`）设计思想，全部在 Go 侧独立实现，不复制 NOCA 源码。
+> **基线**：第一阶段可靠性加固完成后的功能分支 @ `de95a2f`（已完成第一阶段 PR 1–8 及 `Manager.Terminate` 竞态修复）
+> **实现原则**：全部在 Go 侧独立实现，不复制外部源码。
 > **复核状态**：已对照 `thinkbot` 当前源码逐模块做执行前工程自审，修正了初版方案中的 **10 处架构/并发/接口契约隐患**（详见文末「§6 执行前自审修正记录」）。
 > **核心原则**：
 > - 延续第一阶段「小步独立 PR、低爆炸半径、先稳定性后重交互、全 `-race` 回归」原则；
@@ -397,7 +397,7 @@ stateDiagram-v2
      2. **满足度检查**：任一条目 `status != "satisfied"` 报 `unmet_criterion`；
      3. **真实证据检查**：每条 `satisfied` 必须至少引用 1 个 `Evidence` 节点 ID，且该节点在 `wf` 中存在：（a）若是前序节点，须 `Status == NodeCompleted && Outcome != OutcomeNoop && !Outcome.IsBlocked()`；（b）若是当前自审节点自身，须当前节点产出非空且 `Outcome != OutcomeNoop && !Outcome.IsBlocked()`。捏造不存在的节点 ID 或引用 `noop`/未完成节点一律判 `invalid_evidence`！
    - **纠偏与闭环联动**：
-     - 若模型输出 `passed: true` 但仅存在格式/引用缺口（`missing_coverage` / `invalid_evidence`，无 `unmet_criterion`），在 `reviewWithInfraRetry` 外层最多发起 **2 次轻量无工具补证修正**（对齐 NOCA `MAX_ASSESSMENT_CORRECTIONS = 2`，不重跑工作节点）；
+     - 若模型输出 `passed: true` 但仅存在格式/引用缺口（`missing_coverage` / `invalid_evidence`，无 `unmet_criterion`），在 `reviewWithInfraRetry` 外层最多发起 **2 次轻量无工具补证修正**（最多 2 次，不重跑工作节点）；
      - 若存在 `unmet_criterion` 或 2 次补证后仍不合规，确定性强制覆写 `reviewResult.Passed = false` 并拼装缺失条目的明确修改反馈，交由现有 `reviewLoop` / `goalFeedbackReset` 自动回退对应工作节点重做！
 3. **状态接口透出**：
    - 在 [`StatusResult`](../workflow/manager.go#L1145) 透出 `AcceptanceCriteria` 与 `CriteriaVerdicts`，供前端与 `task_detail` 直接展示逐项验收状态。
@@ -424,7 +424,7 @@ stateDiagram-v2
 
 ## 5. 执行与回归验证准则
 
-1. **分支与提交策略**：每个 PR 独立一个英文 commit（无 `Co-authored-by`，不含生产细节），启动执行时先将本方案同步归档至仓库 `docs/noca-phase2-plan.md`。
+1. **分支与提交策略**：每个 PR 独立一个英文 commit（无 `Co-authored-by`，不含生产细节），启动执行时先将本方案同步归档至仓库 `docs/workflow-reliability-phase2-plan.md`。
 2. **分批里程碑全量 `-race` 门禁**：
    - **Batch 1 完成门禁**：`go test -race -count=1 ./config/... ./skill/... ./llm/... ./workflow/...` && `go build -o /dev/null ./cmd`
    - **Batch 2 完成门禁**：`go test -race -count=1 ./dao/... ./workflow/... ./api/...` && `go build -o /dev/null ./cmd`
