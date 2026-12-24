@@ -514,6 +514,9 @@ func (m *Manager) analyzeAndRun(ctx context.Context, wf *Workflow, maxParallel i
 	}
 	wf.Nodes = nodes
 	wf.PlanPartial = planRes.Partial
+	if wf.GoalMode && len(planRes.AcceptanceCriteria) > 0 {
+		wf.AcceptanceCriteria = cloneAcceptanceCriteria(planRes.AcceptanceCriteria)
+	}
 	wf.RebuildIndex()
 
 	// 编译工作流图：校验 DAG + 计算拓扑排序 + 构建邻接索引
@@ -1252,6 +1255,10 @@ type StatusResult struct {
 
 	// PendingInput 当工作流处于 awaiting_input 时返回当前等待用户回答的问题详情。
 	PendingInput *WorkflowInputRequest `json:"pendingInput,omitempty"`
+
+	// AcceptanceCriteria / CriteriaVerdicts GoalMode 需求级验收清单与逐项证据裁决。
+	AcceptanceCriteria []AcceptanceCriterion `json:"acceptanceCriteria,omitempty"`
+	CriteriaVerdicts   []CriterionVerdict    `json:"criteriaVerdicts,omitempty"`
 }
 
 // ProgressInfo 是工作流进度信息。
@@ -1335,10 +1342,12 @@ func (m *Manager) GetStatus(wfID string) (*StatusResult, error) {
 
 		// 并发写冲突：默认并行 3 节点共享同一工作区且无文件锁，
 		// 冲突必须能在详情接口看到，否则用户面对「结果莫名不对」毫无头绪。
-		WriteConflicts: wf.WriteConflicts,
-		PlanPartial:    wf.PlanPartial,
-		Caveats:        append([]string(nil), wf.Caveats...),
-		PendingInput:   cloneInputRequest(wf.PendingInput),
+		WriteConflicts:     wf.WriteConflicts,
+		PlanPartial:        wf.PlanPartial,
+		Caveats:            append([]string(nil), wf.Caveats...),
+		PendingInput:       cloneInputRequest(wf.PendingInput),
+		AcceptanceCriteria: cloneAcceptanceCriteria(wf.AcceptanceCriteria),
+		CriteriaVerdicts:   cloneCriteriaVerdicts(wf.CriteriaVerdicts),
 	}, nil
 }
 

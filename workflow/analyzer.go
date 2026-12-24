@@ -308,7 +308,8 @@ standard. You MUST follow these rules:
 4. **Multi-module / multi-stage requests** (e.g. "review N modules one by one, only move on when a module has no new issues, then review everything"):
    - Split each module/stage into a **separate node** and **chain them with dependencies in order** (m1 → m2 → ... → overall review), so the next one starts only after the previous one converges;
    - Set "review": true on every module node with a concrete reviewPrompt (e.g. "check this module item by item; pass only when no issue remains"). Goal mode makes each node review itself repeatedly until it passes, and modules do not interfere with each other;
-   - You do NOT need to fill "feedback" on these intermediate nodes (a self-loop is wired automatically) — you only need the final acceptance node's feedback to be correct.`
+   - You do NOT need to fill "feedback" on these intermediate nodes (a self-loop is wired automatically) — you only need the final acceptance node's feedback to be correct.
+5. **Requirement-level acceptance checklist (optional, recommended)**: alongside "nodes", you may include a top-level "acceptanceCriteria" array of up to 8 concrete, verifiable requirement strings inside <result> (e.g. "acceptanceCriteria": ["All unit tests pass", "GET /items returns 404 for unknown IDs"]). The final acceptance node will be deterministically gated against every listed item.`
 
 // analyzerResultTagRedoHint 在解析失败（缺失 <result> 标签）时附加到下一轮重试的任务末尾，
 // 明确告诉模型必须严格用 <result>...</result> 包裹最终 DAG JSON，使「打回重做」真正生效。
@@ -347,14 +348,16 @@ type dagNodeSpec struct {
 
 // dagSpec 是分析器输出的 DAG 规范（从 LLM JSON 解析）。
 type dagSpec struct {
-	Nodes   []dagNodeSpec `json:"nodes"`
-	Partial bool          `json:"-"` // 标记节点由 recoverTruncatedDAGNodes 从闭合 <result> 内的残缺 JSON 部分挽救而来
+	Nodes              []dagNodeSpec `json:"nodes"`
+	AcceptanceCriteria []any         `json:"acceptanceCriteria,omitempty"`
+	Partial            bool          `json:"-"` // 标记节点由 recoverTruncatedDAGNodes 从闭合 <result> 内的残缺 JSON 部分挽救而来
 }
 
 // AnalyzeResult 保存需求分析的产物与完整性元数据。
 type AnalyzeResult struct {
-	Nodes   []*DAGNode
-	Partial bool // 为 true 表示末次尝试接受了闭合 <result> 内部分挽救的残缺计划
+	Nodes              []*DAGNode
+	AcceptanceCriteria []AcceptanceCriterion
+	Partial            bool // 为 true 表示末次尝试接受了闭合 <result> 内部分挽救的残缺计划
 }
 
 // Analyze 分析需求并生成 DAG 节点列表（向后兼容包装，内部委托给 AnalyzePlan）。
@@ -651,7 +654,15 @@ func (a *Analyzer) AnalyzePlan(ctx context.Context, requirement string, goalMode
 			logger.Debugw("node", "id", n.ID, "name", n.Name,
 				"deps", n.Dependencies, "review", n.Review)
 		}
-		return &AnalyzeResult{Nodes: nodes, Partial: spec.Partial}, nil
+		var criteria []AcceptanceCriterion
+		if goalMode {
+			criteria = normalizeAcceptanceCriteria(spec.AcceptanceCriteria, 1)
+		}
+		return &AnalyzeResult{
+			Nodes:              nodes,
+			AcceptanceCriteria: criteria,
+			Partial:            spec.Partial,
+		}, nil
 	}
 
 	span.RecordError(lastErr)

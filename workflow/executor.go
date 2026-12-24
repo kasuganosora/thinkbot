@@ -416,6 +416,9 @@ type ReviewResult struct {
 	Outcome string `json:"outcome,omitempty"`
 	// OutcomeReason 自报原因（一句话），供日志、事件与前端展示。
 	OutcomeReason string `json:"outcome_reason,omitempty"`
+
+	// Criteria GoalMode 终审节点输出的逐项验收判定与证据引用列表（可选）。
+	Criteria []CriterionVerdict `json:"criteria,omitempty"`
 }
 
 // Review 通过独立的 Review SubAgent 检查节点产物是否符合需求。
@@ -431,8 +434,17 @@ func (e *Executor) Review(ctx context.Context, node *DAGNode, product string) (*
 	defer span.End()
 
 	logger := e.nodeLogger(ctx, node)
+
+	// 轻量无工具补证修正：当 Scheduler 检测到上一轮终审 JSON 仅存在条目漏覆或引用缺陷
+	// （无 unmet_criterion）时，通过 ctx 传入 CorrectionHint，直接走无工具单步修正，
+	// 不再触发任何工作区工具调用或重跑工作节点。
+	if rc, hasRC := reviewCriteriaFromContext(ctx); hasRC && strings.TrimSpace(rc.CorrectionHint) != "" {
+		return e.reviewCriteriaCorrection(ctx, node, product, rc)
+	}
+
+	rc, _ := reviewCriteriaFromContext(ctx)
 	reviewPrompt := buildReviewSystemPrompt(node.ReviewPrompt)
-	reviewTask := buildReviewTaskWithSkills(node, product, e.lookupSkillVerification(node.Skills))
+	reviewTask := buildReviewTaskWithSkillsAndCriteria(node, product, e.lookupSkillVerification(node.Skills), rc)
 
 	logger.Debugw("reviewing node", "product_len", len(product), "tool_profile", node.ToolProfile)
 
@@ -538,6 +550,8 @@ func (e *Executor) reviewVerdictOnly(ctx context.Context, node *DAGNode, priorAn
 		analysis = analysis[len(analysis)-reviewVerdictOnlyMaxAnalysis:]
 	}
 
+	rc, hasRC := reviewCriteriaFromContext(ctx)
+
 	sysPrompt := `You convert a code-review analysis into a single machine-readable verdict.
 
 You are given a reviewer's analysis of a task output. The reviewer failed to emit the
@@ -551,18 +565,35 @@ Rules:
   documentation gaps. Those are non-blocking.
 - If the analysis shows the build and tests pass and no blocking defect is described,
   the verdict is passed=true.
-- Judge ONLY from the analysis given. Do not call tools. Do not re-review the code.
+- Judge ONLY from the analysis given. Do not call tools. Do not re-review the code.`
+
+	if hasRC {
+		sysPrompt += `
+
+Reply with EXACTLY ONE line of JSON and nothing else, including the mandatory "criteria" array covering every listed criterion ID:
+{"passed": true, "criteria": [{"id": "r1", "status": "satisfied", "evidence": ["n1"], "note": ""}], "notes": "<non-blocking observations, or empty>"}
+or
+{"passed": false, "feedback": "<specific, actionable revision feedback>", "criteria": [{"id": "r1", "status": "unmet", "evidence": [], "note": "<gap>"}], "notes": ""}
+Write "feedback", "note", and "notes" in Chinese (中文); keep the JSON keys and criterion/node IDs exactly as shown.`
+	} else {
+		sysPrompt += `
 
 Reply with EXACTLY ONE line of JSON and nothing else:
 {"passed": true, "notes": "<non-blocking observations, or empty>"}
 or
 {"passed": false, "feedback": "<specific, actionable revision feedback>", "notes": ""}
 Write "feedback" and "notes" in Chinese (中文); keep the JSON keys exactly as shown.`
+	}
 
-	task := fmt.Sprintf("## Reviewed Task\n%s\n\n## Reviewer Analysis (tail)\n%s\n\n"+
-		"Output the verdict JSON on a single line now.", node.Name, analysis)
+	var taskBuilder strings.Builder
+	fmt.Fprintf(&taskBuilder, "## Reviewed Task\n%s\n\n## Reviewer Analysis (tail)\n%s", node.Name, analysis)
+	if hasRC {
+		taskBuilder.WriteString("\n\n")
+		taskBuilder.WriteString(formatReviewCriteriaBlock(rc))
+	}
+	taskBuilder.WriteString("\n\nOutput the verdict JSON on a single line now.")
 
-	raw, err := e.saMgr.DelegateStream(ctx, sysPrompt, task,
+	raw, err := e.saMgr.DelegateStream(ctx, sysPrompt, taskBuilder.String(),
 		subagent.WithSkipTools(),
 		subagent.WithStuckTimeout(verdictOnlyStuckTimeout))
 	if err != nil {
@@ -585,6 +616,47 @@ Write "feedback" and "notes" in Chinese (中文); keep the JSON keys exactly as 
 		return &ReviewResult{Passed: passed, Feedback: feedback, Source: ReviewSourceVerdictLine}, nil
 	}
 	return nil, errs.Newf("node %q: verdict-only review returned no parseable verdict (tail=%s)",
+		node.ID, reviewRawTail(raw))
+}
+
+// reviewCriteriaCorrection 发起一次轻量无工具补证修正调用：仅修正 criteria 覆盖缺口或证据节点引用，
+// 绝不重新调用工具或重跑工作节点。
+func (e *Executor) reviewCriteriaCorrection(ctx context.Context, node *DAGNode, product string, rc reviewCriteriaContext) (*ReviewResult, error) {
+	sysPrompt := `You are fixing a machine-readable review verdict JSON that failed deterministic acceptance-criteria validation.
+
+Rules:
+- Do NOT call tools. Do NOT invent node IDs.
+- Cover EVERY criterion ID r1..rn listed in the checklist.
+- Set status="satisfied" ONLY if backed by at least one eligible node ID from the provided list in "evidence".
+- If a criterion is not genuinely backed by an eligible node, set status="unmet" and set "passed": false with actionable feedback.
+
+Reply with EXACTLY ONE line of JSON and nothing else:
+{"passed": true, "criteria": [{"id": "r1", "status": "satisfied", "evidence": ["n1"], "note": ""}], "notes": ""}
+or
+{"passed": false, "feedback": "<specific feedback>", "criteria": [{"id": "r1", "status": "unmet", "evidence": [], "note": "<gap>"}], "notes": ""}
+Write "feedback", "note", and "notes" in Chinese (中文); keep JSON keys and IDs exact.`
+
+	tail := strings.TrimSpace(product)
+	if len(tail) > reviewVerdictOnlyMaxAnalysis {
+		tail = tail[len(tail)-reviewVerdictOnlyMaxAnalysis:]
+	}
+	var tb strings.Builder
+	fmt.Fprintf(&tb, "## Reviewed Task\n%s\n\n## Output Under Review (tail)\n%s\n\n%s\n\nOutput the corrected verdict JSON on a single line now.",
+		node.Name, tail, formatReviewCriteriaBlock(rc))
+
+	raw, err := e.saMgr.DelegateStream(ctx, sysPrompt, tb.String(),
+		subagent.WithSkipTools(),
+		subagent.WithStuckTimeout(verdictOnlyStuckTimeout))
+	if err != nil {
+		return nil, errs.Wrapf(err, "node %q criteria correction failed", node.ID)
+	}
+	if r, ok := reviewResultFromJSON(lastNonEmptyLine(raw)); ok {
+		return r, nil
+	}
+	if r, ok := reviewResultFromJSON(raw); ok {
+		return r, nil
+	}
+	return nil, errs.Newf("node %q: criteria correction returned no parseable verdict JSON (tail=%s)",
 		node.ID, reviewRawTail(raw))
 }
 
@@ -723,6 +795,10 @@ func buildReviewTask(node *DAGNode, product string) string {
 // buildReviewTaskWithSkills 构建审查任务输入；当节点绑定技能存在非空 ## Verification 检查项时，
 // 经清洗、限长并用随机定界符 SKILL_VERIFICATION 围栏注入到 user prompt（保持 system prompt 纯静态可缓存）。
 func buildReviewTaskWithSkills(node *DAGNode, product string, skillChecks map[string]string) string {
+	return buildReviewTaskWithSkillsAndCriteria(node, product, skillChecks, reviewCriteriaContext{})
+}
+
+func buildReviewTaskWithSkillsAndCriteria(node *DAGNode, product string, skillChecks map[string]string, rc reviewCriteriaContext) string {
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "## Original Task Requirement\n%s\n\n## Node Name\n%s\n\n## Output Under Review\n%s",
 		node.Task, node.Name, product)
@@ -730,6 +806,10 @@ func buildReviewTaskWithSkills(node *DAGNode, product string, skillChecks map[st
 	if block := formatSkillVerificationBlock(skillChecks, node.Task, product); block != "" {
 		sb.WriteString("\n\n")
 		sb.WriteString(block)
+	}
+	if cblock := formatReviewCriteriaBlock(rc); cblock != "" {
+		sb.WriteString("\n\n")
+		sb.WriteString(cblock)
 	}
 
 	sb.WriteString("\n\nReview the output above. Fail it ONLY if a blocking defect exists (see your review rules); ")
@@ -936,6 +1016,9 @@ func reviewResultFromJSON(s string) (*ReviewResult, bool) {
 		if s, isStr := reason.(string); isStr {
 			res.OutcomeReason = s
 		}
+	}
+	if criteria := parseCriteriaVerdictsFromProbe(probe); len(criteria) > 0 {
+		res.Criteria = criteria
 	}
 	return res, true
 }

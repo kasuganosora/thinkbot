@@ -275,6 +275,12 @@ type Workflow struct {
 	// UserAnswers 按节点归档用户历次对 ask_user_input 的回答，供恢复后的节点作为隔离数据消费。
 	UserAnswers []WorkflowUserAnswer `json:"userAnswers,omitempty"`
 
+	// AcceptanceCriteria GoalMode 下由分析器拆解的需求级验收清单（r1..rn，最多 8 条）。
+	AcceptanceCriteria []AcceptanceCriterion `json:"acceptanceCriteria,omitempty"`
+
+	// CriteriaVerdicts 最近一次终审节点产出的逐项验收判定与证据引用。
+	CriteriaVerdicts []CriterionVerdict `json:"criteriaVerdicts,omitempty"`
+
 	// Origin 提交工作流的那一轮对话的身份（平台 / 会话 / 用户）。续跑等由工作流触发的注入回合
 	// 按它做工具权限评估，拿到与原回合相同（且不超过）的工具，而不是以 "system" 身份只拿到
 	// 基础工具。为空（历史数据 / 非对话提交）时续跑回合保持旧行为。
@@ -289,6 +295,20 @@ type Workflow struct {
 	reverseAdj map[string][]string `json:"-"` // nodeID → 依赖该节点的节点列表（下游）
 	inDegree   map[string]int      `json:"-"` // nodeID → 入度（依赖数）
 	roots      []string            `json:"-"` // 入度为 0 的根节点
+}
+
+// AcceptanceCriterion 描述 GoalMode 下的一条需求级可验收条目（r1..rn）。
+type AcceptanceCriterion struct {
+	ID   string `json:"id"`
+	Text string `json:"text"`
+}
+
+// CriterionVerdict 描述终审节点对单条 AcceptanceCriterion 的验收结论与节点证据引用。
+type CriterionVerdict struct {
+	ID       string   `json:"id"`
+	Status   string   `json:"status"`             // "satisfied" | "unmet"
+	Evidence []string `json:"evidence,omitempty"` // 证明满足该条目的合法节点 ID 列表
+	Note     string   `json:"note,omitempty"`
 }
 
 // WorkflowInputOption 描述工作流提问的一个候选选项。

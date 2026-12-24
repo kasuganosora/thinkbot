@@ -198,7 +198,7 @@ func (m *Manager) Steer(ctx context.Context, wfID string, req SteerRequest) (*St
 		}
 	}
 
-	newNodes, err := m.analyzer.ReplanRemaining(ctx, latest, guidance)
+	newNodes, extraCriteria, err := m.analyzer.ReplanRemainingWithCriteria(ctx, latest, guidance)
 	if err != nil {
 		return abandon(errs.Wrap(err, "incremental replan failed"))
 	}
@@ -236,6 +236,10 @@ func (m *Manager) Steer(ctx context.Context, wfID string, req SteerRequest) (*St
 		latest.PendingInput = nil
 	}
 	latest.Nodes = combined
+	if latest.GoalMode && len(extraCriteria) > 0 {
+		latest.AcceptanceCriteria = mergeAcceptanceCriteria(latest.AcceptanceCriteria, extraCriteria)
+	}
+	latest.CriteriaVerdicts = nil
 	latest.RebuildIndex()
 	if err := latest.Compile(); err != nil {
 		return abandon(errs.Wrap(err, "failed to compile replanned workflow"))
@@ -373,6 +377,13 @@ func wireGoalModeRemaining(nodes []*DAGNode, completedIDs map[string]struct{}) {
 // ReplanRemaining 根据已完成锚点与用户新纠偏指示，仅规划剩余新工作节点。
 // 严拒残缺 JSON（spec.Partial == true）与空节点列表。
 func (a *Analyzer) ReplanRemaining(ctx context.Context, wf *Workflow, guidance string) ([]*DAGNode, error) {
+	nodes, _, err := a.ReplanRemainingWithCriteria(ctx, wf, guidance)
+	return nodes, err
+}
+
+// ReplanRemainingWithCriteria 根据已完成锚点与用户新纠偏指示规划剩余新工作节点，
+// 并在 GoalMode 下同步提取用户新增的需求级验收条目（可选）。
+func (a *Analyzer) ReplanRemainingWithCriteria(ctx context.Context, wf *Workflow, guidance string) ([]*DAGNode, []AcceptanceCriterion, error) {
 	ctx, span := a.tracer.Start(ctx, "workflow.analyzer.replan")
 	defer span.End()
 
@@ -391,22 +402,22 @@ func (a *Analyzer) ReplanRemaining(ctx context.Context, wf *Workflow, guidance s
 	)
 	raw, err := a.saMgr.DelegateStream(callCtx, analyzerSystemPrompt, task, callOpts...)
 	if err != nil {
-		return nil, errs.Wrap(err, "replan LLM call failed")
+		return nil, nil, errs.Wrap(err, "replan LLM call failed")
 	}
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
-		return nil, errs.New("replan returned empty response")
+		return nil, nil, errs.New("replan returned empty response")
 	}
 
 	spec, perr := parseDAGSpec(raw)
 	if perr != nil {
-		return nil, errs.Wrap(perr, "replan output parse failed")
+		return nil, nil, errs.Wrap(perr, "replan output parse failed")
 	}
 	if spec.Partial {
-		return nil, errs.New("replan output was partially truncated; refusing incomplete replan")
+		return nil, nil, errs.New("replan output was partially truncated; refusing incomplete replan")
 	}
 	if len(spec.Nodes) == 0 {
-		return nil, errs.New("replan produced 0 nodes")
+		return nil, nil, errs.New("replan produced 0 nodes")
 	}
 
 	nodes := make([]*DAGNode, 0, len(spec.Nodes))
@@ -429,7 +440,7 @@ func (a *Analyzer) ReplanRemaining(ctx context.Context, wf *Workflow, guidance s
 		}
 		profile, perr := ParseToolProfile(rawProfile)
 		if perr != nil {
-			return nil, errs.Wrapf(perr, "replanned node %q has invalid toolProfile", sn.ID)
+			return nil, nil, errs.Wrapf(perr, "replanned node %q has invalid toolProfile", sn.ID)
 		}
 		filteredSkills, _ := filterAllowedNodeSkills(sn.Skills, allowedSkills)
 		nodes = append(nodes, &DAGNode{
@@ -449,7 +460,11 @@ func (a *Analyzer) ReplanRemaining(ctx context.Context, wf *Workflow, guidance s
 			Status:        NodePending,
 		})
 	}
-	return nodes, nil
+	var extraCriteria []AcceptanceCriterion
+	if wf != nil && wf.GoalMode && len(spec.AcceptanceCriteria) > 0 {
+		extraCriteria = normalizeAcceptanceCriteria(spec.AcceptanceCriteria, len(wf.AcceptanceCriteria)+1)
+	}
+	return nodes, extraCriteria, nil
 }
 
 func buildReplanTask(wf *Workflow, guidance, skillSection string) string {
@@ -501,6 +516,14 @@ func buildReplanTask(wf *Workflow, guidance, skillSection string) string {
 		sb.WriteString("## Previous Steering Notes\n")
 		for i, note := range wf.SteerNotes {
 			fmt.Fprintf(&sb, "%d. %s\n", i+1, sanitizeFeedback(note).Cleaned)
+		}
+		sb.WriteString("\n")
+	}
+
+	if wf.GoalMode && len(wf.AcceptanceCriteria) > 0 {
+		sb.WriteString("## Existing Acceptance Criteria (preserved automatically; include \"acceptanceCriteria\" only to append NEW requirements)\n")
+		for _, c := range wf.AcceptanceCriteria {
+			fmt.Fprintf(&sb, "- %s: %s\n", c.ID, c.Text)
 		}
 		sb.WriteString("\n")
 	}

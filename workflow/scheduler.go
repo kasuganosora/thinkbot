@@ -955,7 +955,23 @@ func (s *Scheduler) reviewLoop(ctx context.Context, node *DAGNode, initialResult
 		// 卡在 reviewing 14+ 分钟），没有整体超时则节点永久停留在 reviewing、scheduler 卡死。
 		// 每次 review 迭代单独一个 timeout；超时则 reviewWithInfraRetry 返回 error，
 		// 交由下方现有 re-execute / 失败逻辑处理。
+		// GoalMode 汇聚终审节点（无下游依赖者）且存在需求级验收清单时，通过 ctx 注入
+		// AcceptanceCriteria 与合法可引用证据节点列表，不改动 NodeExecutor.Review 签名。
+		s.mu.Lock()
+		isGoalSink := s.isGoalSinkReviewNodeLocked(node)
+		var baseRC reviewCriteriaContext
+		if isGoalSink {
+			baseRC = reviewCriteriaContext{
+				Criteria:        cloneAcceptanceCriteria(s.wf.AcceptanceCriteria),
+				EligibleNodeIDs: eligibleEvidenceNodeIDs(s.wf, node, result),
+			}
+		}
+		s.mu.Unlock()
+
 		reviewCtx, reviewCancel := context.WithTimeout(ctx, s.reviewTimeout())
+		if isGoalSink {
+			reviewCtx = withReviewCriteria(reviewCtx, baseRC)
+		}
 		reviewResult, err := s.reviewWithInfraRetry(reviewCtx, node, result, iter+1)
 		reviewCancel()
 		if err != nil {
@@ -970,11 +986,6 @@ func (s *Scheduler) reviewLoop(ctx context.Context, node *DAGNode, initialResult
 		// Outcome 与 Passed 正交：Passed 是「产物合不合格」，Outcome 是
 		// 「做没做成、为什么」。二者都要记，缺一就只能靠猜。
 		s.mu.Lock()
-		node.ReviewHistory = append(node.ReviewHistory, ReviewRecord{
-			Iteration: iter + 1,
-			Passed:    reviewResult.Passed,
-			Feedback:  reviewResult.Feedback,
-		})
 		if oc, valid := ParseNodeOutcome(reviewResult.Outcome); valid {
 			node.Outcome = oc
 			node.OutcomeReason = reviewResult.OutcomeReason
@@ -987,6 +998,78 @@ func (s *Scheduler) reviewLoop(ctx context.Context, node *DAGNode, initialResult
 		blocked := node.Outcome.IsBlocked()
 		blockedReason := node.OutcomeReason
 		s.mu.Unlock()
+
+		// 确定性需求级验收门控（仅 GoalMode 汇聚终审节点且非 blocked 场景）：
+		//   1. 仅存在覆盖缺口或引用缺陷（无 unmet_criterion）时，最多发起 2 次轻量无工具补证修正（不重跑工作节点）；
+		//   2. 若存在 unmet_criterion 或 2 次补证后仍不合规，确定性强制覆写 Passed=false 并拼装明确反馈。
+		if isGoalSink && !blocked {
+			s.mu.Lock()
+			val := validateCriteriaVerdicts(s.wf, node, result, reviewResult.Criteria)
+			s.mu.Unlock()
+
+			if reviewResult.Passed && val.OnlyCitationOrCoverageGap() {
+				for attempt := 1; attempt <= maxCriteriaCorrectionRetries; attempt++ {
+					if s.isTerminated() {
+						return result, errs.New("terminated during criteria correction")
+					}
+					s.logger.Warnw("review criteria coverage/evidence gap, requesting lightweight correction",
+						"node_id", node.ID, "attempt", attempt,
+						"missing", val.MissingCoverage, "invalid_evidence", val.InvalidEvidence)
+
+					corrRC := baseRC
+					corrRC.EligibleNodeIDs = val.EligibleNodeIDs
+					corrRC.CorrectionHint = val.CorrectionPrompt()
+					corrRC.PriorVerdicts = cloneCriteriaVerdicts(reviewResult.Criteria)
+
+					corrCtx, corrCancel := context.WithTimeout(ctx, s.reviewTimeout())
+					corrCtx = withReviewCriteria(corrCtx, corrRC)
+					corrRes, corrErr := s.reviewWithInfraRetry(corrCtx, node, result, iter+1)
+					corrCancel()
+					if corrErr != nil {
+						s.logger.Warnw("criteria correction attempt failed",
+							"node_id", node.ID, "attempt", attempt, "error", corrErr)
+						break
+					}
+					reviewResult = corrRes
+					s.mu.Lock()
+					val = validateCriteriaVerdicts(s.wf, node, result, reviewResult.Criteria)
+					s.mu.Unlock()
+					if val.Valid || !reviewResult.Passed || !val.OnlyCitationOrCoverageGap() {
+						break
+					}
+				}
+			}
+
+			s.mu.Lock()
+			if len(reviewResult.Criteria) > 0 {
+				s.wf.CriteriaVerdicts = cloneCriteriaVerdicts(reviewResult.Criteria)
+			}
+			s.mu.Unlock()
+
+			if reviewResult.Passed && !val.Valid {
+				s.logger.Warnw("deterministic criteria gate forced review fail",
+					"node_id", node.ID,
+					"unmet", val.UnmetCriteria,
+					"missing", val.MissingCoverage,
+					"invalid_evidence", val.InvalidEvidence)
+				reviewResult.Passed = false
+				gateFeedback := val.FailureFeedback()
+				if strings.TrimSpace(reviewResult.Feedback) != "" {
+					reviewResult.Feedback = gateFeedback + "\n" + strings.TrimSpace(reviewResult.Feedback)
+				} else {
+					reviewResult.Feedback = gateFeedback
+				}
+			}
+		}
+
+		s.mu.Lock()
+		node.ReviewHistory = append(node.ReviewHistory, ReviewRecord{
+			Iteration: iter + 1,
+			Passed:    reviewResult.Passed,
+			Feedback:  reviewResult.Feedback,
+		})
+		s.mu.Unlock()
+		s.persist()
 
 		// 硬失败（缺工具 / 缺上游数据）：**既不迭代也不重试**，直接收尾。
 		//
@@ -1598,6 +1681,28 @@ func (s *Scheduler) computeFinalStatus() WorkflowStatus {
 		return WorkflowCompleted
 	}
 	return WorkflowFailed
+}
+
+// isGoalSinkReviewNodeLocked 判断当前节点是否为 GoalMode 下携带需求级验收清单的汇聚终审节点
+// （无任何下游依赖节点，即 reverseAdj[node.ID] 为空）。调用方须持 s.mu。
+func (s *Scheduler) isGoalSinkReviewNodeLocked(node *DAGNode) bool {
+	if s.wf == nil || node == nil || !s.wf.GoalMode || len(s.wf.AcceptanceCriteria) == 0 {
+		return false
+	}
+	if s.wf.compiled {
+		return len(s.wf.reverseAdj[node.ID]) == 0
+	}
+	for _, other := range s.wf.Nodes {
+		if other == nil || other.ID == node.ID {
+			continue
+		}
+		for _, dep := range other.Dependencies {
+			if dep == node.ID {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // isAwaitingInput 判断调度器是否已因节点触发 ask_user_input 进入挂起等待状态。
