@@ -77,6 +77,7 @@ func (m *Manager) Resume(wfID string) error {
 
 	reset := resetUnfinishedNodes(wf)
 	wf.ResumeCount++
+	m.detectConfigDrift(wf)
 	wf.Status = WorkflowRunning
 	wf.Error = ""
 	wf.FinishedAt = nil
@@ -86,7 +87,7 @@ func (m *Manager) Resume(wfID string) error {
 	// workflow again if the next model call is still rate-limited.
 	wf.QuotaResumeAt = nil
 
-	if err := m.repo.Save(wf); err != nil {
+	if err := m.repo.SaveWithOptions(wf, SaveOptions{AllowReopen: true}); err != nil {
 		return abandon(errs.Wrap(err, "failed to persist workflow before resume"))
 	}
 

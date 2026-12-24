@@ -1,6 +1,7 @@
 package workflow
 
 import (
+	"errors"
 	"sort"
 	"sync"
 	"time"
@@ -15,6 +16,45 @@ import (
 // ============================================================================
 // Repository — 持久化仓储（内存优先 + DB 双写）
 // ============================================================================
+
+var (
+	// ErrStaleRevision 表示写入时指定的 ExpectedRevision 与持久化最新 Revision 不一致。
+	ErrStaleRevision = errors.New("workflow stale revision")
+
+	// ErrTerminalOverwrite 表示试图在未显式 AllowReopen 的情况下覆盖已处于终态的工作流状态
+	// （如滞后 goroutine 把 terminated/completed 回写成 running，或将一种终态覆写为另一种终态）。
+	ErrTerminalOverwrite = errors.New("workflow terminal state cannot be overwritten")
+)
+
+// SaveOptions 控制 Repository.SaveWithOptions 的乐观并发与终态保护行为。
+type SaveOptions struct {
+	// ExpectedRevision > 0 时要求存储中的当前 Revision 必须精确匹配，否则返回 ErrStaleRevision。
+	ExpectedRevision int64
+	// AllowReopen 为 true 时允许合法重开入口（Resume / restartFromNode / Steer）
+	// 将终态工作流重新转回非终态。
+	AllowReopen bool
+}
+
+// validateStatusTransition 校验工作流状态持久化转移不变量：
+//   - 已终态 → 同一终态（如 SetNeedsContinuation / ConfirmContinuation / DissociateSessionWorkflows
+//     更新元数据）：合法放行；
+//   - 已终态 → 非终态：仅当 allowReopen == true 时允许，否则返回 ErrTerminalOverwrite；
+//   - 已终态 A → 另一终态 B（如 terminated → completed）：始终拒绝并返回 ErrTerminalOverwrite。
+func validateStatusTransition(cur, next WorkflowStatus, allowReopen bool) error {
+	if !cur.IsTerminal() {
+		return nil
+	}
+	if next == cur {
+		return nil
+	}
+	if !next.IsTerminal() {
+		if allowReopen {
+			return nil
+		}
+		return errs.Wrapf(ErrTerminalOverwrite, "cannot transition terminal status %s to %s without AllowReopen", cur, next)
+	}
+	return errs.Wrapf(ErrTerminalOverwrite, "cannot overwrite terminal status %s with %s", cur, next)
+}
 
 // maxCacheSize 缓存条目上限。超过时淘汰最早的终态工作流。
 const maxCacheSize = 500
@@ -42,46 +82,110 @@ func NewRepository(db *gorm.DB, logger *zap.SugaredLogger) *Repository {
 	}
 }
 
-// Save 保存工作流（内存 + DB 双写）。
-// 内存缓存存储 **深拷贝快照**，确保后续 Get 返回的是不可变快照，
-// 不会被 Scheduler 的并发写操作影响。
+// Save 保存工作流（内存 + DB 双写），默认启用终态防回写保护且不做 Revision CAS。
 func (r *Repository) Save(wf *Workflow) error {
+	return r.SaveWithOptions(wf, SaveOptions{})
+}
+
+// SaveWithOptions 带跨实例事务级终态保护与可选 Revision 乐观锁的持久化写入。
+//
+// 当 r.db != nil 时，校验直接在 SQLite 事务内对照 DB 最新行执行，
+// 防止同进程多 Repository 实例（如 WorkflowService 与 per-bot 引擎）之间用旧快照覆写终态。
+func (r *Repository) SaveWithOptions(wf *Workflow, opts SaveOptions) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	// 维护最后落库时间（与 DB updated_at 列一致），供卡死看门狗判陈旧。
-	wf.UpdatedAt = time.Now()
-
-	// 深拷贝存入缓存，隔离 Scheduler 的实时修改
-	snapshot := cloneWorkflow(wf)
-	r.cache[wf.ID] = snapshot
-
-	// 缓存超过上限时淘汰终态工作流
-	if len(r.cache) > maxCacheSize {
-		r.evictTerminal()
-	}
+	origRev := wf.Revision
+	origUpdatedAt := wf.UpdatedAt
+	now := time.Now()
 
 	if r.db != nil {
-		model, err := ToModel(wf)
+		var savedModel *dao.WorkflowModel
+		err := r.db.Transaction(func(tx *gorm.DB) error {
+			var nextRev int64 = 1
+			var existing dao.WorkflowModel
+			qerr := tx.First(&existing, "id = ?", wf.ID).Error
+			switch {
+			case qerr == nil:
+				if cur, derr := FromModel(&existing); derr == nil && cur != nil {
+					if verr := validateStatusTransition(cur.Status, wf.Status, opts.AllowReopen); verr != nil {
+						return verr
+					}
+					if opts.ExpectedRevision > 0 && cur.Revision != opts.ExpectedRevision {
+						return errs.Wrapf(ErrStaleRevision, "workflow %s revision mismatch: expected %d, got %d",
+							wf.ID, opts.ExpectedRevision, cur.Revision)
+					}
+					nextRev = cur.Revision + 1
+				}
+			case errors.Is(qerr, gorm.ErrRecordNotFound):
+				if opts.ExpectedRevision > 0 {
+					return errs.Wrapf(ErrStaleRevision, "workflow %s does not exist (expected revision %d)",
+						wf.ID, opts.ExpectedRevision)
+				}
+			default:
+				return errs.Wrapf(qerr, "failed to load workflow %s before save", wf.ID)
+			}
+
+			wf.Revision = nextRev
+			wf.UpdatedAt = now
+			model, merr := ToModel(wf)
+			if merr != nil {
+				return errs.Wrapf(merr, "failed to serialize workflow %s", wf.ID)
+			}
+			if serr := tx.Save(model).Error; serr != nil {
+				return errs.Wrapf(serr, "failed to save workflow %s to DB", wf.ID)
+			}
+			savedModel = model
+			return nil
+		})
 		if err != nil {
-			return errs.Wrapf(err, "failed to serialize workflow %s", wf.ID)
+			wf.Revision = origRev
+			wf.UpdatedAt = origUpdatedAt
+			if !errors.Is(err, ErrTerminalOverwrite) && !errors.Is(err, ErrStaleRevision) {
+				r.logger.Errorw("failed to persist workflow to DB",
+					"workflow_id", wf.ID, "error", err)
+			}
+			return err
 		}
-		if err := r.db.Save(model).Error; err != nil {
-			r.logger.Errorw("failed to persist workflow to DB",
-				"workflow_id", wf.ID, "error", err)
-			return errs.Wrapf(err, "failed to save workflow %s to DB", wf.ID)
-		}
+
 		// 用 DB 实际写入的时间戳校准缓存快照。
 		//
 		// WorkflowModel.UpdatedAt 命中 gorm 的 autoUpdateTime 约定，保存时会被 gorm
 		// 用自己的 time.Now() 覆盖，比上面赋的值略晚。若不校准，Get 的新鲜度比对会
 		// 认为「自己刚写的缓存已过期」，每次读都白白重新从 DB 反序列化一遍。
-		if !model.UpdatedAt.IsZero() {
-			snapshot.UpdatedAt = model.UpdatedAt
-			wf.UpdatedAt = model.UpdatedAt
+		if savedModel != nil && !savedModel.UpdatedAt.IsZero() {
+			wf.UpdatedAt = savedModel.UpdatedAt
 		}
+		snapshot := cloneWorkflow(wf)
+		r.cache[wf.ID] = snapshot
+		if len(r.cache) > maxCacheSize {
+			r.evictTerminal()
+		}
+		return nil
 	}
 
+	// 纯内存模式（db == nil）：对本地缓存执行完全一致的状态转移与 Revision 校验。
+	var nextRev int64 = 1
+	if cur, exists := r.cache[wf.ID]; exists && cur != nil {
+		if verr := validateStatusTransition(cur.Status, wf.Status, opts.AllowReopen); verr != nil {
+			return verr
+		}
+		if opts.ExpectedRevision > 0 && cur.Revision != opts.ExpectedRevision {
+			return errs.Wrapf(ErrStaleRevision, "workflow %s revision mismatch: expected %d, got %d",
+				wf.ID, opts.ExpectedRevision, cur.Revision)
+		}
+		nextRev = cur.Revision + 1
+	} else if opts.ExpectedRevision > 0 {
+		return errs.Wrapf(ErrStaleRevision, "workflow %s does not exist (expected revision %d)",
+			wf.ID, opts.ExpectedRevision)
+	}
+
+	wf.Revision = nextRev
+	wf.UpdatedAt = now
+	r.cache[wf.ID] = cloneWorkflow(wf)
+	if len(r.cache) > maxCacheSize {
+		r.evictTerminal()
+	}
 	return nil
 }
 

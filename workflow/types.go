@@ -253,6 +253,17 @@ type Workflow struct {
 	// ResumeCount 记录该工作流被显式 Resume 的累计次数（用于观测与排障）。
 	ResumeCount int `json:"resumeCount,omitempty"`
 
+	// Revision 单调递增的持久化版本号，由 Repository.SaveWithOptions 在事务内维护。
+	Revision int64 `json:"revision,omitempty"`
+
+	// ConfigFingerprint 提交/恢复时生效引擎配置的 16 位 SHA-256 指纹
+	// （仅覆盖 Model / DefaultToolProfile / SerializeWrites / GoalMode，不含密钥或 URL）。
+	ConfigFingerprint string `json:"configFingerprint,omitempty"`
+
+	// ConfigChangedOnResume 标记工作流在 Resume / Recover 时检测到引擎配置漂移，
+	// 透出至 Caveats 供用户知悉。
+	ConfigChangedOnResume bool `json:"configChangedOnResume,omitempty"`
+
 	// Origin 提交工作流的那一轮对话的身份（平台 / 会话 / 用户）。续跑等由工作流触发的注入回合
 	// 按它做工具权限评估，拿到与原回合相同（且不超过）的工具，而不是以 "system" 身份只拿到
 	// 基础工具。为空（历史数据 / 非对话提交）时续跑回合保持旧行为。

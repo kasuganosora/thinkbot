@@ -1379,6 +1379,10 @@ func (s *Scheduler) persist() {
 	snapshot := cloneWorkflow(s.wf)
 	s.mu.Unlock()
 	if err := s.repo.Save(snapshot); err != nil {
+		if errors.Is(err, ErrTerminalOverwrite) {
+			s.logger.Debugw("skipped stale scheduler persist after terminal state", "error", err)
+			return
+		}
 		s.logger.Errorw("failed to persist workflow state", "error", err)
 		s.metrics.PersistErrors.Add(1)
 	}

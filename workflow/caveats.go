@@ -29,6 +29,10 @@ func computeWorkflowCaveats(wf *Workflow) []string {
 		caveats = append(caveats,
 			"plan_partial: the workflow DAG was partially salvaged from truncated analyzer output on the final attempt; some originally planned steps may be missing")
 	}
+	if wf.ConfigChangedOnResume {
+		caveats = append(caveats,
+			"config_changed_on_resume: workflow model or scheduling settings changed between initial submission and resume")
+	}
 
 	for _, n := range wf.Nodes {
 		if n == nil {

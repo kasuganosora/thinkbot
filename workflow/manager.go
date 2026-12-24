@@ -238,6 +238,7 @@ func (m *Manager) Submit(ctx context.Context, req SubmitRequest) (*SubmitResult,
 	wf.BotID = req.BotID
 	wf.SessionID = req.SessionID
 	wf.Origin = req.Origin
+	wf.ConfigFingerprint = m.configFingerprint(wf.GoalMode)
 
 	// 持久化初始状态
 	if err := m.repo.Save(wf); err != nil {
@@ -792,6 +793,7 @@ func (m *Manager) resumeQuotaInterrupted(wf *Workflow) {
 	}
 
 	// 重置：清掉配额暂停标记、恢复 pending 节点状态。
+	m.detectConfigDrift(wf)
 	wf.Status = WorkflowRunning
 	wf.QuotaResumeAt = nil
 	resetCount := 0
@@ -909,6 +911,7 @@ func (m *Manager) recover(ctx context.Context) (*RecoveryResult, error) {
 
 		// 标记为 interrupted（恢复前的中间态）
 		prevStatus := wf.Status
+		m.detectConfigDrift(wf)
 		wf.Status = WorkflowInterrupted
 		_ = m.repo.Save(wf)
 
@@ -1590,12 +1593,13 @@ func (m *Manager) restartFromNode(wf *Workflow, nodeID string) (*ControlResult, 
 
 	// 重置目标节点及被级联跳过的下游。
 	revived := resetForRetry(wf, nodeID)
+	m.detectConfigDrift(wf)
 
 	wf.Status = WorkflowRunning
 	wf.Error = ""
 	wf.FinishedAt = nil
 	wf.Caveats = nil
-	if err := m.repo.Save(wf); err != nil {
+	if err := m.repo.SaveWithOptions(wf, SaveOptions{AllowReopen: true}); err != nil {
 		return nil, errs.Wrapf(err, "failed to persist workflow before retry")
 	}
 
