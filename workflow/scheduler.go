@@ -70,9 +70,10 @@ type Scheduler struct {
 	ec          EngineConfig
 	maxParallel int
 	tracer      trace.Tracer
-	logger      *zap.SugaredLogger
-	emitter     *outbound.EventEmitter // 可为 nil
-	metrics     *ManagerMetrics        // 可为 nil（测试时）
+	logger     *zap.SugaredLogger
+	emitter    *outbound.EventEmitter // 可为 nil
+	eventStore EventStore             // 可为 nil（独立单测模式）
+	metrics    *ManagerMetrics        // 可为 nil（测试时）
 
 	// 自愈：失败节点根因诊断 + 局部重分析。nil 表示关闭自愈（测试/轻量场景）。
 	analyzer *Analyzer
@@ -148,6 +149,11 @@ func NewScheduler(wf *Workflow, executor NodeExecutor, repo *Repository, cfg Sch
 	}
 }
 
+// SetEventStore 注入持久化事件存储（由 Manager.runScheduler 装配）。
+func (s *Scheduler) SetEventStore(es EventStore) {
+	s.eventStore = es
+}
+
 // Run 阻塞执行工作流直到所有节点到达终态，或被 Pause / Terminate。
 // 返回最终的工作流状态。
 func (s *Scheduler) Run(ctx context.Context) WorkflowStatus {
@@ -185,7 +191,7 @@ func (s *Scheduler) Run(ctx context.Context) WorkflowStatus {
 
 	// 发布工作流开始执行事件
 	if !stopped {
-		s.emitter.Emit(ctx, outbound.EventWorkflowRunning, s.wf.ID, map[string]any{
+		s.emitNodeEvent(ctx, outbound.EventWorkflowRunning, map[string]any{
 			"node_count":   len(s.wf.Nodes),
 			"max_parallel": s.maxParallel,
 		})
@@ -1425,9 +1431,18 @@ func (s *Scheduler) persist() {
 	}
 }
 
-// emitNodeEvent 发布节点级事件（透传 ctx 保持 trace 链路）。
+// emitNodeEvent 发布节点级事件（透传 ctx 保持 trace 链路）并同步落盘到 EventStore。
 func (s *Scheduler) emitNodeEvent(ctx context.Context, eventType outbound.EventType, data map[string]any) {
 	s.emitter.Emit(ctx, eventType, s.wf.ID, data)
+	if s.eventStore != nil {
+		if _, err := s.eventStore.Append(s.wf.ID, eventType, data); err != nil {
+			s.logger.Warnw("failed to persist workflow node event",
+				"workflow_id", s.wf.ID, "event_type", eventType, "error", err)
+			if s.metrics != nil {
+				s.metrics.PersistErrors.Add(1)
+			}
+		}
+	}
 }
 
 // emitCascadeSkipEvent 发布级联跳过事件。直接使用 CascadeSkip 返回的 skippedIDs，

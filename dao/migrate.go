@@ -38,6 +38,7 @@ func Migrate(database *gorm.DB) error {
 		&NotifyEvent{},
 		&MemoryCompactState{},
 		&MemoryDigestState{},
+		&WorkflowEventModel{},
 	); err != nil {
 		return err
 	}
@@ -166,12 +167,24 @@ var memoryIndexSpecs = []indexSpec{
 	},
 }
 
+// workflowEventIndexSpecs 工作流持久化事件游标查询需要的联合索引。
+var workflowEventIndexSpecs = []indexSpec{
+	{
+		name: "idx_workflow_events_wf_seq",
+		ddl:  `CREATE INDEX IF NOT EXISTS idx_workflow_events_wf_seq ON workflow_events (workflow_id, seq)`,
+	},
+}
+
 // ensureIndexes 幂等地补齐索引。
 //
 // 与 ensureColumns 分离：DDL 依赖的列必须先由 ensureColumns 建好，
 // 且 GORM AutoMigrate 既不认识 partial index、也不会给存量表补索引。
 func ensureIndexes(db *gorm.DB) error {
-	for _, s := range append(append([]indexSpec(nil), sessionIndexSpecs...), memoryIndexSpecs...) {
+	all := make([]indexSpec, 0, len(sessionIndexSpecs)+len(memoryIndexSpecs)+len(workflowEventIndexSpecs))
+	all = append(all, sessionIndexSpecs...)
+	all = append(all, memoryIndexSpecs...)
+	all = append(all, workflowEventIndexSpecs...)
+	for _, s := range all {
 		if err := db.Exec(s.ddl).Error; err != nil {
 			return fmt.Errorf("create index %s: %w", s.name, err)
 		}

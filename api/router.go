@@ -371,6 +371,7 @@ func (s *Server) registerRoutes() {
 		{
 			wfRead.GET("/:wfId", s.handleGetWorkflowStatus)
 			wfRead.GET("/:wfId/nodes", s.handleGetWorkflowNodes)
+			wfRead.GET("/:wfId/events", s.handleGetWorkflowEvents)
 			wfRead.POST("/:wfId/nodes/:nodeId/retry", s.handleRetryWorkflowNode)
 			wfRead.POST("/:wfId/continue", s.handleContinueWorkflow)
 			wfRead.POST("/:wfId/terminate", s.handleTerminateWorkflow)

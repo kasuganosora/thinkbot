@@ -163,6 +163,51 @@ func (s *Server) handleGetWorkflowNodes(c *gin.Context) {
 	OK(c, result)
 }
 
+// handleGetWorkflowEvents 按单调游标 ?after=seq&limit=N 增量查询工作流持久化事件轨迹。
+// GET /api/workflows/:wfId/events?after=0&limit=100
+func (s *Server) handleGetWorkflowEvents(c *gin.Context) {
+	wfID := c.Param("wfId")
+	if strings.TrimSpace(wfID) == "" {
+		Fail(c, errs.BadRequest("workflow id is required"))
+		return
+	}
+
+	var afterSeq int64
+	if rawAfter := strings.TrimSpace(c.Query("after")); rawAfter != "" {
+		v, err := strconv.ParseInt(rawAfter, 10, 64)
+		if err != nil || v < 0 {
+			Fail(c, errs.BadRequest("invalid after cursor"))
+			return
+		}
+		afterSeq = v
+	}
+	limit := 100
+	if rawLimit := strings.TrimSpace(c.Query("limit")); rawLimit != "" {
+		v, err := strconv.Atoi(rawLimit)
+		if err != nil || v <= 0 {
+			Fail(c, errs.BadRequest("invalid limit"))
+			return
+		}
+		if v > 500 {
+			v = 500
+		}
+		limit = v
+	}
+
+	mgr, err := s.workflowSvc.ManagerForWorkflow(wfID)
+	if err != nil {
+		Fail(c, errs.Wrap(err, "workflow engine not available"))
+		return
+	}
+
+	res, err := mgr.ListEvents(wfID, afterSeq, limit)
+	if err != nil {
+		Fail(c, errs.Wrap(err, "failed to list workflow events"))
+		return
+	}
+	OK(c, res)
+}
+
 // handleRecoverWorkflows 恢复所有中断的工作流。
 // POST /api/workflows/recover
 //

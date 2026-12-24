@@ -82,6 +82,14 @@ func NewRepository(db *gorm.DB, logger *zap.SugaredLogger) *Repository {
 	}
 }
 
+// DB 返回底层数据库连接（纯内存模式下返回 nil）。
+func (r *Repository) DB() *gorm.DB {
+	if r == nil {
+		return nil
+	}
+	return r.db
+}
+
 // Save 保存工作流（内存 + DB 双写），默认启用终态防回写保护且不做 Revision CAS。
 func (r *Repository) Save(wf *Workflow) error {
 	return r.SaveWithOptions(wf, SaveOptions{})

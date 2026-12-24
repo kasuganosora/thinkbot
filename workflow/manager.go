@@ -48,8 +48,9 @@ type Manager struct {
 	ec       EngineConfig
 	tracer   trace.Tracer
 	tp       trace.TracerProvider
-	logger   *zap.SugaredLogger
-	emitter  *outbound.EventEmitter // 可为 nil（NoOp 模式）
+	logger     *zap.SugaredLogger
+	emitter    *outbound.EventEmitter // 可为 nil（NoOp 模式）
+	eventStore EventStore             // 工作流持久化事件存储（始终非 nil；db==nil 时退化为内存实现）
 
 	mu      sync.RWMutex
 	running map[string]*runningInstance
@@ -75,6 +76,9 @@ type Manager struct {
 
 	// quotaWatchOnce 确保配额续跑看门狗只启动一次。
 	quotaWatchOnce sync.Once
+
+	// lastEventPrune 记录上次按保留期清理 workflow_events 的 UnixNano，限流每小时最多执行一次。
+	lastEventPrune atomic.Int64
 
 	// 原子计数器 — 可观测性指标
 	metrics ManagerMetrics
@@ -156,6 +160,7 @@ func NewManager(repo *Repository, analyzer *Analyzer, executor *Executor, tp tra
 		tp:                tp,
 		logger:            logger.With("stage", "workflow_manager"),
 		emitter:           outbound.NewEventEmitter(bus, ""),
+		eventStore:        NewEventStore(repo.DB(), logger),
 		running:           make(map[string]*runningInstance),
 		consumed:          make(map[string]bool),
 		needsContinuation: make(map[string]bool),
@@ -288,9 +293,16 @@ func (m *Manager) Submit(ctx context.Context, req SubmitRequest) (*SubmitResult,
 	}, nil
 }
 
-// emitWorkflowEvent 发布工作流级事件（workflow_id 作为 TraceID，供 SSE 订阅端筛选）。
+// emitWorkflowEvent 发布工作流级事件（workflow_id 作为 TraceID，供 SSE 订阅端筛选）并同步落盘到 EventStore。
 func (m *Manager) emitWorkflowEvent(ctx context.Context, wfID string, eventType outbound.EventType, data map[string]any) {
 	m.emitter.Emit(ctx, eventType, wfID, data)
+	if m.eventStore != nil {
+		if _, err := m.eventStore.Append(wfID, eventType, data); err != nil {
+			m.logger.Warnw("failed to persist workflow event",
+				"workflow_id", wfID, "event_type", eventType, "error", err)
+			m.metrics.PersistErrors.Add(1)
+		}
+	}
 }
 
 // SetOnWorkflowCompleted 设置工作流终态回调（api 层注入）。
@@ -535,6 +547,7 @@ func (m *Manager) runScheduler(ctx context.Context, wf *Workflow, maxParallel in
 
 	cfg := SchedulerConfig{MaxParallel: maxParallel}
 	scheduler := NewScheduler(wf, m.executor, m.repo, cfg, m.ec, m.tp, m.logger, m.emitter, &m.metrics, m.analyzer)
+	scheduler.SetEventStore(m.eventStore)
 
 	m.mu.Lock()
 	stop := false
@@ -693,6 +706,18 @@ func (m *Manager) SweepStaleForBot(ctx context.Context, botID string) {
 			continue
 		}
 		m.forceFailStale(wf, age)
+	}
+
+	// 顺带按保留期清理过期工作流事件（限流每小时最多执行一次），防止 SQLite 长期膨胀。
+	if m.eventStore != nil {
+		last := m.lastEventPrune.Load()
+		if last == 0 || now.Sub(time.Unix(0, last)) >= time.Hour {
+			if m.lastEventPrune.CompareAndSwap(last, now.UnixNano()) {
+				if err := m.eventStore.PruneOlderThan(now.Add(-defaultEventRetention)); err != nil {
+					m.logger.Warnw("stuck-watchdog: failed to prune expired workflow events", "error", err)
+				}
+			}
+		}
 	}
 }
 
@@ -1754,6 +1779,46 @@ func (m *Manager) cleanupRunning(wfID string) {
 // GetWorkflow 获取工作流领域对象（内部使用）。
 func (m *Manager) GetWorkflow(wfID string) (*Workflow, error) {
 	return m.repo.Get(wfID)
+}
+
+// ListEvents 按单调游标（afterSeq）增量查询指定工作流的持久化事件轨迹。
+// 当工作流不存在时返回 errs.NotFound（对应 HTTP 404）。
+func (m *Manager) ListEvents(wfID string, afterSeq int64, limit int) (*EventListResult, error) {
+	wfID = strings.TrimSpace(wfID)
+	if wfID == "" {
+		return nil, errs.BadRequest("workflow id is required")
+	}
+	if _, err := m.repo.Get(wfID); err != nil {
+		if strings.Contains(strings.ToLower(err.Error()), "not found") {
+			return nil, errs.NotFound(fmt.Sprintf("workflow %s not found", wfID))
+		}
+		return nil, err
+	}
+	if m.eventStore == nil {
+		return &EventListResult{
+			WorkflowID: wfID,
+			Events:     []PersistedWorkflowEvent{},
+			NextSeq:    afterSeq,
+			HasMore:    false,
+		}, nil
+	}
+	events, hasMore, err := m.eventStore.ListAfter(wfID, afterSeq, limit)
+	if err != nil {
+		return nil, err
+	}
+	if events == nil {
+		events = []PersistedWorkflowEvent{}
+	}
+	nextSeq := afterSeq
+	if len(events) > 0 {
+		nextSeq = events[len(events)-1].Seq
+	}
+	return &EventListResult{
+		WorkflowID: wfID,
+		Events:     events,
+		NextSeq:    nextSeq,
+		HasMore:    hasMore,
+	}, nil
 }
 
 // ListWorkflows 列出最近的工作流（按创建时间降序）。
