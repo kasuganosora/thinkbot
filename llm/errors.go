@@ -64,6 +64,11 @@ type LLMError struct {
 	// It is safe to log. It never contains free-text messages, headers, or secrets.
 	SafeDetail string `json:"safeDetail,omitempty"`
 
+	// ToolSchemaRejected is a pure boolean classifier set in memory during HTTP 400/422
+	// error parsing when the provider rejected a tool JSON Schema keyword (e.g. pattern,
+	// minLength, $schema). Raw upstream error text is never retained here.
+	ToolSchemaRejected bool `json:"toolSchemaRejected,omitempty"`
+
 	// cause is the underlying error (for errors.Is/errors.As chain).
 	cause error
 }
@@ -155,3 +160,13 @@ func IsRetryableLLMError(err error) bool {
 	}
 	return false
 }
+
+// IsToolSchemaRejectedError reports whether err is a structured *LLMError flagged as a
+// tool JSON Schema rejection by the provider adapter.
+func IsToolSchemaRejectedError(err error) bool {
+	if llmErr, ok := AsLLMError(err); ok && llmErr != nil {
+		return llmErr.ToolSchemaRejected
+	}
+	return false
+}
+

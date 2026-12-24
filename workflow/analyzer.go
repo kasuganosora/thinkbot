@@ -124,7 +124,7 @@ const analyzerSystemPromptTemplate = `You are a task decomposition specialist, a
 ## Hard Constraints
 
 - Every sub-task runs in an isolated SubAgent equipped with workspace tools governed by its "toolProfile" ("readonly", "analysis", "edit", or "full" — see "Tool Profile" below). Note that "analysis", "edit", and "full" all grant shell command and code execution, and "edit" / "full" also grant file creation and editing. Sub-tasks CAN and SHOULD directly run commands and inspect or modify workspace files within their profile — NEVER generate a placeholder node that claims it cannot call tools, reports an inability to execute commands, or instructs the SubAgent not to use tools granted by its profile.
-- Sub-tasks CANNOT call workflow tools ("task", "task_detail", "task_control"), "spawn" sub-agents, or ask the user interactive questions mid-execution (no nested workflows or sub-agent delegation).
+- Sub-tasks CANNOT call workflow tools ("task", "task_detail", "task_control") or "spawn" sub-agents (no nested workflows or sub-agent delegation); a sub-task may call "ask_user_input" ONLY when genuinely blocked on a missing user decision that cannot be inferred from the workspace.
 - Sub-tasks do NOT inherit the user's conversation history: each node only sees its own "task", "systemPrompt", and completed upstream "dependencies" outputs, so "task" descriptions MUST be self-contained with all required context (paths, URLs, constraints, and acceptance criteria).
 
 ## Dependency Rules
@@ -215,6 +215,14 @@ Execution: (n1∥n2∥n3∥n4) → n5
   feedback to its direct upstream work nodes.
 - toolProfile: [optional] the workspace-tool tier this node needs — one of
   "readonly" | "analysis" | "edit" | "full". See the section below.
+- writeScope: [optional] array of relative workspace directory/file path prefixes this
+  write node will modify (e.g. ["frontend/"], ["api/", "cmd/"]). Read-only and analysis
+  nodes run in parallel automatically; write nodes with disjoint writeScope prefixes also
+  run in parallel, while overlapping or omitted writeScope runs serially to prevent
+  concurrent file conflicts.
+- skills: [optional] up to 3 skill names chosen strictly from the Available Skills list
+  (when provided in the user prompt) whose specialized checks apply to this node. Omit
+  when no listed skill applies.
 
 ## Tool Profile (least privilege)
 
@@ -231,9 +239,9 @@ including shell execution and file deletion. Declare only what the task actually
 Rules:
 
 - **Default to the narrowest tier that still lets the node finish.**
-- Analysis / review / reporting tasks that only read code → "readonly".
-- Tasks that must run commands (tests, lint, builds, inspections) without modifying files → "analysis".
-- Tasks that create or modify files (and may also run commands) → "edit".
+- Analysis / review / reporting tasks that only read code → "readonly" (runs concurrently).
+- Tasks that must run commands (tests, lint, builds, inspections) without modifying files → "analysis" (runs concurrently).
+- Tasks that create or modify files (and may also run commands) → "edit"; when multiple write nodes target disjoint subdirectories, declare "writeScope" (e.g. ["frontend/"]) so they can safely run in parallel.
 - Use "full" **only** when the task genuinely needs to delete or move files.
 - If you omit this field, the node gets "full" (current behavior). Declaring a narrower
   tier is always preferred when the task allows it.
@@ -253,7 +261,8 @@ You MUST return the DAG wrapped in <result> tags, with exactly this JSON structu
       "maxRetries": 2,
       "maxIterations": 3,
       "feedback": [],
-      "toolProfile": "edit"
+      "toolProfile": "edit",
+      "writeScope": []
     }
   ]
 }
@@ -299,7 +308,8 @@ standard. You MUST follow these rules:
 4. **Multi-module / multi-stage requests** (e.g. "review N modules one by one, only move on when a module has no new issues, then review everything"):
    - Split each module/stage into a **separate node** and **chain them with dependencies in order** (m1 → m2 → ... → overall review), so the next one starts only after the previous one converges;
    - Set "review": true on every module node with a concrete reviewPrompt (e.g. "check this module item by item; pass only when no issue remains"). Goal mode makes each node review itself repeatedly until it passes, and modules do not interfere with each other;
-   - You do NOT need to fill "feedback" on these intermediate nodes (a self-loop is wired automatically) — you only need the final acceptance node's feedback to be correct.`
+   - You do NOT need to fill "feedback" on these intermediate nodes (a self-loop is wired automatically) — you only need the final acceptance node's feedback to be correct.
+5. **Requirement-level acceptance checklist (optional, recommended)**: alongside "nodes", you may include a top-level "acceptanceCriteria" array of up to 8 concrete, verifiable requirement strings inside <result> (e.g. "acceptanceCriteria": ["All unit tests pass", "GET /items returns 404 for unknown IDs"]). The final acceptance node will be deterministically gated against every listed item.`
 
 // analyzerResultTagRedoHint 在解析失败（缺失 <result> 标签）时附加到下一轮重试的任务末尾，
 // 明确告诉模型必须严格用 <result>...</result> 包裹最终 DAG JSON，使「打回重做」真正生效。
@@ -330,14 +340,36 @@ type dagNodeSpec struct {
 	// 空值合法，表示 full（不过滤）——存量数据与未声明场景都依赖这个默认。
 	// 非空但非法的取值在下方 convert 阶段直接报错，不静默降级。
 	ToolProfile string `json:"toolProfile"`
+	// WriteScope 写节点声明的相对目录/文件路径前缀列表（可选）。
+	WriteScope []string `json:"writeScope,omitempty"`
+	// Skills 节点绑定的技能名列表（可选，经目录白名单过滤，最多 3 个）。
+	Skills []string `json:"skills,omitempty"`
 }
 
 // dagSpec 是分析器输出的 DAG 规范（从 LLM JSON 解析）。
 type dagSpec struct {
-	Nodes []dagNodeSpec `json:"nodes"`
+	Nodes              []dagNodeSpec `json:"nodes"`
+	AcceptanceCriteria []any         `json:"acceptanceCriteria,omitempty"`
+	Partial            bool          `json:"-"` // 标记节点由 recoverTruncatedDAGNodes 从闭合 <result> 内的残缺 JSON 部分挽救而来
 }
 
-// Analyze 分析需求并生成 DAG 节点列表。
+// AnalyzeResult 保存需求分析的产物与完整性元数据。
+type AnalyzeResult struct {
+	Nodes              []*DAGNode
+	AcceptanceCriteria []AcceptanceCriterion
+	Partial            bool // 为 true 表示末次尝试接受了闭合 <result> 内部分挽救的残缺计划
+}
+
+// Analyze 分析需求并生成 DAG 节点列表（向后兼容包装，内部委托给 AnalyzePlan）。
+func (a *Analyzer) Analyze(ctx context.Context, requirement string, goalMode bool, onProgress ...func(attempt int, phase string)) ([]*DAGNode, error) {
+	res, err := a.AnalyzePlan(ctx, requirement, goalMode, onProgress...)
+	if err != nil {
+		return nil, err
+	}
+	return res.Nodes, nil
+}
+
+// AnalyzePlan 分析需求并生成 DAG 节点列表及完整性元数据。
 //
 // goalMode 为 true 时进入「目标模式」：分析完成后会自动把最终（无下游）节点的
 // review 打开并将其 feedback 回退边接线到直接上游工作节点，从而实现
@@ -348,7 +380,7 @@ type dagSpec struct {
 // body 为空），导致解析直接失败、整个工作流在分析（准备）阶段就 failed 且无法恢复。
 // 改为仅靠 system prompt 约束输出 JSON，并依赖 parseDAGSpec/ExtractJSON 的 markdown
 // 容错提取。同时加入重试，偶发的空响应或截断可被自动恢复。
-func (a *Analyzer) Analyze(ctx context.Context, requirement string, goalMode bool, onProgress ...func(attempt int, phase string)) ([]*DAGNode, error) {
+func (a *Analyzer) AnalyzePlan(ctx context.Context, requirement string, goalMode bool, onProgress ...func(attempt int, phase string)) (*AnalyzeResult, error) {
 	ctx, span := a.tracer.Start(ctx, "workflow.analyzer.analyze")
 	defer span.End()
 
@@ -371,6 +403,10 @@ func (a *Analyzer) Analyze(ctx context.Context, requirement string, goalMode boo
 	task := fmt.Sprintf("Decompose the following requirement into a DAG of sub-tasks:\n\n%s", requirement)
 	if goalMode {
 		task += "\n\n" + goalModeAnalyzerHint
+	}
+	skillSection, allowedSkills := buildAnalyzerSkillCatalog(a.ec.SkillCatalog)
+	if skillSection != "" {
+		task += "\n\n" + skillSection
 	}
 
 	// GLM 的空响应退化通常不是单次抖动，而是持续数十秒到数分钟的窗口：
@@ -443,14 +479,15 @@ func (a *Analyzer) Analyze(ctx context.Context, requirement string, goalMode boo
 		if err != nil {
 			var budget *subagent.ToolBudgetError
 			if errors.As(err, &budget) {
-				// The last step may already contain the DAG. Keep it when it parses.
-				if _, perr := parseDAGSpec(budget.Text); perr == nil {
+				// The last step may already contain the DAG. Keep it when it parses completely
+				// (or on the final attempt if partially salvaged).
+				if spec, perr := parseDAGSpec(budget.Text); perr == nil && (!spec.Partial || attempt == maxAttempts) {
 					raw = budget.Text
 					err = nil
 				} else {
 					lastErr = errs.Wrap(fmt.Errorf("%w: %s", errAnalyzerToolBudget, budget.Error()), "analyzer exploration budget exhausted")
 					appendAnalyzerReason(&analyzerRedoReasons,
-						"Your previous attempt used up the exploration tool budget before emitting a parseable DAG. Inspect less and output the DAG JSON earlier.")
+						"Your previous attempt used up the exploration tool budget before emitting a complete, parseable DAG. Inspect less and output the full DAG JSON earlier.")
 					logger.Warnw("analyzer exploration budget exhausted, will retry",
 						"attempt", attempt, "max_attempts", maxAttempts, "reason", budget.Reason)
 					continue
@@ -518,6 +555,18 @@ func (a *Analyzer) Analyze(ctx context.Context, requirement string, goalMode boo
 			continue
 		}
 
+		// 闭合 <result> 内 JSON 损坏导致 recoverTruncatedDAGNodes 部分挽救：
+		// 非末次尝试绝不默默接受漏节点的残缺计划，附精简提示重试；仅在末次尝试且 DAG 校验
+		// 通过时接受并标记 Partial=true。
+		if spec.Partial && attempt < maxAttempts {
+			lastErr = errs.Wrap(errAnalyzerParse, "analyzer output inside <result> was partially truncated")
+			appendAnalyzerReason(&analyzerRedoReasons,
+				"Your previous <result> JSON was incomplete or corrupted so only a partial subset of nodes could be parsed. Reduce the number of nodes and keep each node's task/systemPrompt concise so the complete, valid JSON finishes cleanly inside <result>...</result>.")
+			logger.Warnw("analyzer output inside <result> was partially recovered, will retry",
+				"attempt", attempt, "max_attempts", maxAttempts, "recovered_nodes", len(spec.Nodes))
+			continue
+		}
+
 		// 转换为领域对象
 		nodes := make([]*DAGNode, 0, len(spec.Nodes))
 		for _, sn := range spec.Nodes {
@@ -551,6 +600,12 @@ func (a *Analyzer) Analyze(ctx context.Context, requirement string, goalMode boo
 				return nil, errs.Wrapf(perr, "node %q has invalid toolProfile", sn.ID)
 			}
 
+			filteredSkills, droppedSkills := filterAllowedNodeSkills(sn.Skills, allowedSkills)
+			if len(droppedSkills) > 0 {
+				logger.Debugw("dropped unknown or excess skills from analyzer node",
+					"node_id", sn.ID, "dropped", droppedSkills)
+			}
+
 			nodes = append(nodes, &DAGNode{
 				ID:            sn.ID,
 				Name:          sn.Name,
@@ -563,6 +618,8 @@ func (a *Analyzer) Analyze(ctx context.Context, requirement string, goalMode boo
 				MaxIterations: maxIter,
 				Feedback:      sn.Feedback,
 				ToolProfile:   profile,
+				WriteScope:    sn.WriteScope,
+				Skills:        filteredSkills,
 			})
 		}
 
@@ -584,13 +641,28 @@ func (a *Analyzer) Analyze(ctx context.Context, requirement string, goalMode boo
 			continue
 		}
 
-		span.SetAttributes(attribute.Int("analyzer.node_count", len(nodes)))
-		logger.Infow("requirement analyzed", "nodes", len(nodes), "attempt", attempt)
+		if spec.Partial {
+			logger.Warnw("accepting partially recovered DAG on final attempt",
+				"nodes", len(nodes), "attempt", attempt)
+		}
+		span.SetAttributes(
+			attribute.Int("analyzer.node_count", len(nodes)),
+			attribute.Bool("analyzer.plan_partial", spec.Partial),
+		)
+		logger.Infow("requirement analyzed", "nodes", len(nodes), "attempt", attempt, "partial", spec.Partial)
 		for _, n := range nodes {
 			logger.Debugw("node", "id", n.ID, "name", n.Name,
 				"deps", n.Dependencies, "review", n.Review)
 		}
-		return nodes, nil
+		var criteria []AcceptanceCriterion
+		if goalMode {
+			criteria = normalizeAcceptanceCriteria(spec.AcceptanceCriteria, 1)
+		}
+		return &AnalyzeResult{
+			Nodes:              nodes,
+			AcceptanceCriteria: criteria,
+			Partial:            spec.Partial,
+		}, nil
 	}
 
 	span.RecordError(lastErr)
@@ -856,6 +928,7 @@ func parseDAGSpec(raw string) (*dagSpec, error) {
 
 	// 清理 markdown 代码块包裹
 	if strings.HasPrefix(raw, "```") {
+		orig := raw
 		lines := strings.Split(raw, "\n")
 		var sb strings.Builder
 		inBlock := false
@@ -872,7 +945,7 @@ func parseDAGSpec(raw string) (*dagSpec, error) {
 		raw = sb.String()
 		if raw == "" {
 			// 没有代码块结束符，直接去除开头的 ```json
-			raw = strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(raw, "```json"), "```"))
+			raw = strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(orig, "```json"), "```"))
 		}
 	}
 
@@ -884,11 +957,11 @@ func parseDAGSpec(raw string) (*dagSpec, error) {
 		return &spec, nil
 	}
 
-	// ---- 截断恢复：LLM 输出因 max_tokens 限制被截断时，JSON 数组可能不完整。
-	// 策略：扫描原始输出，提取 nodes 数组中每个完整的 { } 对象（括号配平），
-	// 丢弃末尾截断的不完整对象，用完整对象重新组装成合法 JSON 再解析。
-	// 这能把「全量解析失败」降级为「少取最后一个节点」，显著提高成功率。
+	// ---- 截断恢复：闭合 <result>...</result> 内 JSON 缺损或被截断时，扫描提取完整对象。
+	// 标记 Partial=true，使 AnalyzePlan 在非末次尝试时主动重试，仅在末次尝试且 DAG 校验通过后
+	// 才接受并对外显式标注 PlanPartial。
 	if recovered, ok := recoverTruncatedDAGNodes(raw); ok && len(recovered.Nodes) > 0 {
+		recovered.Partial = true
 		return recovered, nil
 	}
 
@@ -1134,6 +1207,8 @@ func mapsToDagNodes(objs []map[string]any) []dagNodeSpec {
 			Dependencies: coalesceStringSlice(obj, "dependencies"),
 			Feedback:     coalesceStringSlice(obj, "feedback"),
 			ToolProfile:  coalesceString(obj, "toolProfile"),
+			WriteScope:   coalesceStringSlice(obj, "writeScope"),
+			Skills:       coalesceStringSlice(obj, "skills"),
 		}
 		if v, ok := obj["review"].(bool); ok {
 			node.Review = v
@@ -1147,6 +1222,90 @@ func mapsToDagNodes(objs []map[string]any) []dagNodeSpec {
 		nodes = append(nodes, node)
 	}
 	return nodes
+}
+
+const (
+	maxAnalyzerSkillCatalogItems = 20
+	maxAnalyzerSkillDescRunes    = 160
+	maxAnalyzerSkillPlanRunes    = 120
+	maxNodeSkills                = 3
+)
+
+// buildAnalyzerSkillCatalog 将轻量技能摘要目录格式化为分析器用户消息的末尾段落，
+// 同时返回小写名 → 规范名的白名单映射。静态 analyzerSystemPrompt 不受影响。
+func buildAnalyzerSkillCatalog(fn func() []WorkflowSkillSummary) (string, map[string]string) {
+	if fn == nil {
+		return "", nil
+	}
+	raw := fn()
+	if len(raw) == 0 {
+		return "", nil
+	}
+
+	allowed := make(map[string]string, len(raw))
+	var sb strings.Builder
+	sb.WriteString("## Available Skills (optional)\n")
+	sb.WriteString("You may attach up to 3 skill names from this exact list to any node's \"skills\" array when relevant. Do NOT invent skill names outside this list.\n")
+
+	count := 0
+	for _, item := range raw {
+		name := strings.TrimSpace(item.Name)
+		if name == "" {
+			continue
+		}
+		key := strings.ToLower(name)
+		if _, dup := allowed[key]; dup {
+			continue
+		}
+		allowed[key] = name
+		count++
+		if count > maxAnalyzerSkillCatalogItems {
+			continue
+		}
+		desc := strings.ReplaceAll(strings.TrimSpace(sanitizeFeedback(item.Description).Cleaned), "\n", " ")
+		desc, _ = truncateRunesUTF8(desc, maxAnalyzerSkillDescRunes, "...")
+		fmt.Fprintf(&sb, "- %s: %s", name, desc)
+		if plan := strings.ReplaceAll(strings.TrimSpace(sanitizeFeedback(item.PlanningNotes).Cleaned), "\n", " "); plan != "" {
+			plan, _ = truncateRunesUTF8(plan, maxAnalyzerSkillPlanRunes, "...")
+			fmt.Fprintf(&sb, " (planning: %s)", plan)
+		}
+		sb.WriteByte('\n')
+	}
+	if len(allowed) == 0 {
+		return "", nil
+	}
+	return strings.TrimRight(sb.String(), "\n"), allowed
+}
+
+// filterAllowedNodeSkills 按白名单过滤去重分析器输出的技能名，最多保留 maxNodeSkills 个。
+// 未知/幻觉技能名静默剔除并在第二返回值上报，绝不因此导致整张 DAG 失败。
+func filterAllowedNodeSkills(requested []string, allowed map[string]string) (kept, dropped []string) {
+	if len(requested) == 0 {
+		return nil, nil
+	}
+	seen := make(map[string]struct{}, len(requested))
+	for _, raw := range requested {
+		name := strings.TrimSpace(raw)
+		if name == "" {
+			continue
+		}
+		key := strings.ToLower(name)
+		canonical, ok := allowed[key]
+		if !ok {
+			dropped = append(dropped, name)
+			continue
+		}
+		if _, dup := seen[canonical]; dup {
+			continue
+		}
+		if len(kept) >= maxNodeSkills {
+			dropped = append(dropped, canonical)
+			continue
+		}
+		seen[canonical] = struct{}{}
+		kept = append(kept, canonical)
+	}
+	return kept, dropped
 }
 
 // GenerateWorkflowID 生成工作流 ID。

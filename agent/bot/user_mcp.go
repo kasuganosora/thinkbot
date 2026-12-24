@@ -36,6 +36,9 @@ func setupUserMCP(b *Bot, params BotParams) {
 	logger := b.logger.With("component", "user_mcp")
 	mgr := mcp.NewManager(logger)
 
+	if err := mcp.TightenBotPermissions(params.ID); err != nil {
+		logger.Warnw("tighten bot mcp permissions failed", "err", err)
+	}
 	entries, err := mcp.LoadBotServers(params.ID)
 	if err != nil {
 		logger.Warnw("load bot mcp servers failed", "err", err)

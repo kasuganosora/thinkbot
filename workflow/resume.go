@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/kasuganosora/thinkbot/agent/outbound"
 	"github.com/kasuganosora/thinkbot/util/errs"
@@ -58,7 +59,11 @@ func (m *Manager) Resume(wfID string) error {
 	}
 
 	switch wf.Status {
-	case WorkflowTerminated, WorkflowFailed, WorkflowInterrupted:
+	case WorkflowTerminated, WorkflowFailed, WorkflowInterrupted, WorkflowPaused:
+	case WorkflowAwaitingInput:
+		if wf.PendingInput != nil {
+			return abandon(errs.Conflict(fmt.Sprintf("workflow %s is awaiting user input; submit an answer first", wfID)))
+		}
 	default:
 		return abandon(errs.Conflict(fmt.Sprintf("workflow %s is already %s", wfID, wf.Status)))
 	}
@@ -75,15 +80,20 @@ func (m *Manager) Resume(wfID string) error {
 	}
 
 	reset := resetUnfinishedNodes(wf)
+	wf.ResumeCount++
+	m.detectConfigDrift(wf)
+	m.resetDelivered(wfID)
 	wf.Status = WorkflowRunning
 	wf.Error = ""
 	wf.FinishedAt = nil
+	wf.Caveats = nil
+	wf.CriteriaVerdicts = nil
 	wf.ClearAnalyzeMessage()
 	// An explicit resume cancels a quota pause. The scheduler parks the
 	// workflow again if the next model call is still rate-limited.
 	wf.QuotaResumeAt = nil
 
-	if err := m.repo.Save(wf); err != nil {
+	if err := m.repo.SaveWithOptions(wf, SaveOptions{AllowReopen: true}); err != nil {
 		return abandon(errs.Wrap(err, "failed to persist workflow before resume"))
 	}
 
@@ -148,10 +158,17 @@ func resetUnfinishedNodes(wf *Workflow) int {
 	if wf == nil {
 		return 0
 	}
+	now := time.Now()
 	reset := 0
 	for _, n := range wf.Nodes {
 		if n == nil || n.Status == NodeCompleted {
 			continue
+		}
+		// 仅对确实启动过且被打断的节点打标（running/reviewing，或 Terminate 期间带 StartedAt
+		// 被标为 skipped 的节点）；从未启动的 ready / 未启动 skipped 不打标。
+		// 必须在下方清空 StartedAt 之前调用。
+		if n.Status == NodeRunning || n.Status == NodeReviewing || (n.Status == NodeSkipped && n.StartedAt != nil) {
+			markInterrupted(n, now)
 		}
 		n.Status = NodePending
 		n.Error = ""

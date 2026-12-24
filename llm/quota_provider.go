@@ -75,7 +75,11 @@ func (p *QuotaRecordingProvider) wrapStream(ctx context.Context, sr *StreamResul
 				// Stream completed — record the accumulated total usage
 				p.recordUsage(ctx, fp.TotalUsage.TotalTokens)
 			}
-			wrapped <- part
+			select {
+			case wrapped <- part:
+			case <-ctx.Done():
+				return
+			}
 		}
 	}()
 

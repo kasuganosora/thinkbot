@@ -138,6 +138,10 @@ type BotService struct {
 	// 且照样被 review 判 completed（空壳产物混进终态，等于静默丢工作成果）。
 	// → WorkflowService 必须优先复用这里的引擎，而不是自建残废实例。
 	wfEngines map[string]*workflow.Manager // botID → 已装配 ToolMgr 的工作流引擎
+	// llmStages 保存每个已启动 bot 的 *stages.LLMStage，供 HITL REST API 路由 ResumeDeferredApproval。
+	llmStages map[string]*stages.LLMStage
+	// hitlStore 进程内共享的 HITL 审批持久化存储（懒初始化复用 s.db）。
+	hitlStore stages.DeferredApprovalStore
 
 	// chatHistory 用于续跑注入时加载会话历史并落库续跑指令。
 	chatHistory *ChatHistoryService
@@ -227,6 +231,7 @@ func NewBotService(db *gorm.DB, store *config.Store, mgr *bot.BotManager, logger
 		messageStarts:      make(map[string]time.Time),
 		containerStarts:    make(map[string]containerStartAttempt),
 		wfEngines:          make(map[string]*workflow.Manager),
+		llmStages:          make(map[string]*stages.LLMStage),
 		chatHistory:        chatHistory,
 
 		memRepos:   make(map[string]*storage.SQLiteRepository),
@@ -1649,6 +1654,57 @@ func (s *BotService) WorkflowEngine(botID string) *workflow.Manager {
 	return nil
 }
 
+// WorkflowEngineExact 仅返回精确匹配指定 botID 的已装配工作流引擎；该 bot 未启动时返回 nil。
+func (s *BotService) WorkflowEngineExact(botID string) *workflow.Manager {
+	if botID == "" {
+		return nil
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.wfEngines[botID]
+}
+
+// AllWorkflowEngines 返回当前所有在线 bot 的工作流引擎映射浅拷贝（botID -> *workflow.Manager）。
+func (s *BotService) AllWorkflowEngines() map[string]*workflow.Manager {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make(map[string]*workflow.Manager, len(s.wfEngines))
+	for id, mgr := range s.wfEngines {
+		if mgr != nil {
+			out[id] = mgr
+		}
+	}
+	return out
+}
+
+// LLMStageExact 返回精确匹配指定 botID 的在线 LLMStage；该 bot 未启动时返回 nil。
+func (s *BotService) LLMStageExact(botID string) *stages.LLMStage {
+	if botID == "" {
+		return nil
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.llmStages[botID]
+}
+
+// HITLStore 返回进程内共享的 HITL 延迟审批持久化存储（懒初始化，供 API 查询与校验）。
+func (s *BotService) HITLStore() (stages.DeferredApprovalStore, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.hitlStore != nil {
+		return s.hitlStore, nil
+	}
+	if s.db == nil {
+		return nil, errs.New("hitl: database not configured")
+	}
+	st, err := stages.NewDeferredApprovalStore(s.db)
+	if err != nil {
+		return nil, err
+	}
+	s.hitlStore = st
+	return st, nil
+}
+
 // 工具调用步数预算的全局默认值。
 // soft：常规任务在此内自然收尾；hard：复杂任务持续产生新调用时自动延长至该安全网。
 const (
@@ -1899,6 +1955,7 @@ func (s *BotService) StartBot(ctx context.Context, id string) error {
 	oldBot := s.botInstances[id]
 	oldSlot := s.llmSlots[id]
 	oldCancel := s.cancelFuncs[id]
+	oldClose := s.closeFuncs[id]
 	s.handoff[id] = oldBot
 	attempt := s.reserveBotStartLocked(ctx, id)
 	ctx = attempt.ctx
@@ -2310,6 +2367,49 @@ func (s *BotService) StartBot(ctx context.Context, id string) error {
 		// 经 scope 自动排除 workflow/spawn/记忆工具，不会套娃。
 		ToolMgr:   toolMgr,
 		ToolBotID: id,
+		SkillCatalog: func() []workflow.WorkflowSkillSummary {
+			mgr, ok := s.RunningSkillManager(id)
+			if !ok || mgr == nil {
+				return nil
+			}
+			names := mgr.EnabledNames()
+			out := make([]workflow.WorkflowSkillSummary, 0, len(names))
+			for _, name := range names {
+				sk, exists := mgr.Get(name)
+				if !exists || sk == nil || !sk.Enabled {
+					continue
+				}
+				out = append(out, workflow.WorkflowSkillSummary{
+					Name:          sk.Name,
+					Description:   sk.Description,
+					PlanningNotes: sk.PlanningNotes(),
+				})
+			}
+			return out
+		},
+		SkillVerification: func(names []string) map[string]string {
+			if len(names) == 0 {
+				return nil
+			}
+			mgr, ok := s.RunningSkillManager(id)
+			if !ok || mgr == nil {
+				return nil
+			}
+			var checks map[string]string
+			for _, name := range names {
+				sk, exists := mgr.Get(name)
+				if !exists || sk == nil || !sk.Enabled {
+					continue
+				}
+				if v := sk.VerificationChecks(); v != "" {
+					if checks == nil {
+						checks = make(map[string]string)
+					}
+					checks[sk.Name] = v
+				}
+			}
+			return checks
+		},
 	})
 	if err := workflow.RegisterTools(toolMgr, wfMgr); err != nil {
 		s.logger.Warnw("failed to register workflow tools", "err", err)
@@ -2368,8 +2468,9 @@ func (s *BotService) StartBot(ctx context.Context, id string) error {
 		s.logger.Warnw("failed to register subagent tools", "err", err)
 	}
 
-	// 注册子代理清理回调，Bot 停止时释放 goroutine 和 LLM 连接
+	// 注册子代理与工作流引擎清理回调，Bot 停止或启动失败回滚时释放监听器、goroutine 和 LLM 连接
 	wfCleanup := func() {
+		wfMgr.Close()
 		wfSaMgr.CloseAll()
 		saMgr.CloseAll()
 	}
@@ -2486,7 +2587,7 @@ func (s *BotService) StartBot(ctx context.Context, id string) error {
 
 	// HITL 续跑锚点存储：默认接入主库（自动迁移 deferred_approvals 表）。
 	// 为 nil 时不持久化（仅记日志），不影响默认路径（默认无 ApprovalHandler）。
-	if hitlStore, herr := stages.NewDeferredApprovalStore(s.db); herr != nil {
+	if hitlStore, herr := s.HITLStore(); herr != nil {
 		s.logger.Warnw("hitl: init deferred approval store failed", "err", herr)
 	} else {
 		llmStage.SetDeferredApprovalStore(hitlStore)
@@ -3932,7 +4033,12 @@ func (s *BotService) StartBot(ctx context.Context, id string) error {
 			s.memRepos[id] = memRepo
 			s.llmBundles[id] = bundle
 			s.toolManagers[id] = toolMgr
+			wfMgr.SetBotID(id)
 			s.wfEngines[id] = wfMgr
+			if s.llmStages == nil {
+				s.llmStages = make(map[string]*stages.LLMStage)
+			}
+			s.llmStages[id] = llmStage
 
 			// HITL 续跑入口：人类确认后，ResumeDeferredApproval 通过此闭包重新编排原始消息。
 			// 走完整 Engine 管线（Recall → LLM → 工具），并在 ctx 中携带预批准，使被 defer
@@ -3943,9 +4049,7 @@ func (s *BotService) StartBot(ctx context.Context, id string) error {
 				return res, err
 			})
 			s.cancelFuncs[id] = botCancel
-			s.closeFuncs[id] = func() {
-				wfCleanup()
-			}
+			s.closeFuncs[id] = wfCleanup
 			if dreamBundle != nil {
 				s.dreamingBundles[id] = dreamBundle
 			}
@@ -3980,11 +4084,24 @@ func (s *BotService) StartBot(ctx context.Context, id string) error {
 	if oldCancel != nil {
 		oldCancel()
 	}
+	if oldClose != nil {
+		oldClose()
+	}
 	if oldBot != nil {
 		oldBot.Stop()
 		oldBot.Close()
 	}
 	s.logger.Infow("bot started", "bot_id", id, "channels", len(allChannels))
+
+	// 该 Bot 上线后接管自己名下尚未结束的工作流。进程启动时的 Recover 只恢复
+	// 当时已在线的 Bot 与空 BotID 历史记录，避免把停机 Bot 的工作流派到其他引擎。
+	if wfMgr := s.WorkflowEngineExact(id); wfMgr != nil {
+		go func(botID string, mgr *workflow.Manager) {
+			if _, err := mgr.RecoverForBot(context.Background(), botID); err != nil {
+				s.logger.Warnw("workflow recovery failed after bot start", "bot_id", botID, "err", err)
+			}
+		}(id, wfMgr)
+	}
 
 	return nil
 }
@@ -4080,6 +4197,7 @@ func (s *BotService) StopBot(id string) {
 	// 该 bot 的工作流引擎随 bot 停止而失效（其 SubAgent 管理器已由 closeFuncs 关闭），
 	// 必须摘掉，否则 WorkflowService 会复用一个已关闭的引擎。
 	delete(s.wfEngines, id)
+	delete(s.llmStages, id)
 	delete(s.llmSlots, id)
 	pendingCancels := make([]context.CancelFunc, 0)
 	prefix := id + ":"
@@ -5328,6 +5446,13 @@ func workflowContinuationText(wf *workflow.Workflow) string {
 				"Reply in Chinese (中文) by default — if the user's original requirement is in another language, match theirs.",
 			wf.Requirement,
 		)
+	}
+
+	if len(wf.Caveats) > 0 {
+		text += " Caveats (must be reported honestly to the user, do not omit them): " +
+			strings.Join(wf.Caveats, "; ") + "."
+	} else if wf.PlanPartial {
+		text += " Warning: the workflow DAG was partially salvaged from truncated analyzer output on the final attempt; some originally planned steps may be missing—verify completeness and mention this caveat to the user."
 	}
 
 	return text

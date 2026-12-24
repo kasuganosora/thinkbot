@@ -130,6 +130,17 @@ func (m *SubAgentManager) SetToolResolver(toolMgr *tools.ToolManager, base tools
 	m.baseCtx = base
 }
 
+// HasToolResolver reports whether a ToolManager is configured on this manager so
+// delegated subagents run with a tool-calling loop.
+func (m *SubAgentManager) HasToolResolver() bool {
+	if m == nil {
+		return false
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.toolMgr != nil
+}
+
 // SetDefaultToolSteps 设置带工具执行回路时的默认最大 LLM 步数预算（0 = 包默认）。
 // 应在 Delegate/DelegateMany/Spawn 调用前设置。
 func (m *SubAgentManager) SetDefaultToolSteps(n int) {
@@ -657,6 +668,7 @@ func delegateProgressFromCtx(ctx context.Context) DelegateProgressHandler {
 }
 
 func (m *SubAgentManager) DelegateMany(ctx context.Context, systemPrompt string, tasks []string, opts ...Option) []TaskResult {
+	ctx = llm.PinWork(ctx, m.provider)
 	// 快照配置（线程安全）
 	timeout, maxConc, defaultOpts := m.snapshotConfig()
 
@@ -675,7 +687,7 @@ func (m *SubAgentManager) DelegateMany(ctx context.Context, systemPrompt string,
 						"allowlist", toolAllowlistFrom(opts...), "available", len(resolved))
 				}
 			}
-			allOpts = append(allOpts, WithTools(tools...), WithToolSteps(m.toolStepsSnapshot()))
+			allOpts = append(allOpts, delegateToolOptions(opts, tools, m.toolStepsSnapshot())...)
 		}
 	}
 
@@ -689,15 +701,20 @@ func (m *SubAgentManager) DelegateMany(ctx context.Context, systemPrompt string,
 
 	results := make([]TaskResult, len(tasks))
 
-	sem := make(chan struct{}, maxConc)
+	var sem chan struct{}
+	if maxConc > 0 {
+		sem = make(chan struct{}, maxConc)
+	}
 	var wg sync.WaitGroup
 
 	for i, task := range tasks {
 		wg.Add(1)
 		go func(idx int, t string) {
 			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
+			if sem != nil {
+				sem <- struct{}{}
+				defer func() { <-sem }()
+			}
 
 			// 进度：子 Agent 实际开始执行（信号量放行后，真正并发起跑）
 			if ph := delegateProgressFromCtx(ctx); ph != nil {

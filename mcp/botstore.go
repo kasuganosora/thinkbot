@@ -34,13 +34,133 @@ type BotServerEntry struct {
 	UpdatedAt string            `json:"updatedAt"`
 }
 
+const (
+	botStoreDirMode  os.FileMode = 0o700
+	botStoreFileMode os.FileMode = 0o600
+)
+
+// botStoreBaseDir 返回 per-bot MCP 配置的根目录。
+func botStoreBaseDir() string {
+	return filepath.Join("data", "mcp")
+}
+
+// validateBotIDSegment 校验 botID 为合法的单层文件名段，拒绝空值、纯空白、"."、".." 及任何路径分隔符或空字节，
+// 防止通过构造恶意 botID 逃逸出 data/mcp/ 目录读写或修改外部文件权限。
+func validateBotIDSegment(botID string) error {
+	if strings.TrimSpace(botID) == "" || botID == "." || botID == ".." || strings.ContainsAny(botID, "/\\\x00") || filepath.Base(botID) != botID {
+		return fmt.Errorf("mcp: invalid bot id %q", botID)
+	}
+	return nil
+}
+
 // BotStoreFile 返回 Bot 的 MCP 服务器配置文件路径。
 func BotStoreFile(botID string) string {
-	return filepath.Join("data", "mcp", botID, "servers.json")
+	seg := botID
+	if validateBotIDSegment(seg) != nil {
+		seg = filepath.Base(strings.NewReplacer("/", "_", "\\", "_", "\x00", "_", "..", "_").Replace(seg))
+		if seg == "" || seg == "." || seg == ".." {
+			seg = "_invalid_"
+		}
+	}
+	return filepath.Join(botStoreBaseDir(), seg, "servers.json")
+}
+
+// chmodNonSymlink 在路径存在且非符号链接时收紧其权限。
+// 绝不跟随符号链接修改外部文件权限。
+func chmodNonSymlink(path string, mode os.FileMode) error {
+	info, err := os.Lstat(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return nil
+	}
+	if info.Mode().Perm() == mode {
+		return nil
+	}
+	return os.Chmod(path, mode)
+}
+
+// TightenBotPermissions 收紧单个 bot 的 MCP 配置目录及 servers.json 权限
+// （目录 0700、文件 0600），跳过符号链接。文件或目录不存在时返回 nil。
+func TightenBotPermissions(botID string) error {
+	if err := validateBotIDSegment(botID); err != nil {
+		return err
+	}
+	var errs []string
+	if err := chmodNonSymlink(botStoreBaseDir(), botStoreDirMode); err != nil {
+		errs = append(errs, err.Error())
+	}
+	path := BotStoreFile(botID)
+	if err := chmodNonSymlink(filepath.Dir(path), botStoreDirMode); err != nil {
+		errs = append(errs, err.Error())
+	}
+	if err := chmodNonSymlink(path, botStoreFileMode); err != nil {
+		errs = append(errs, err.Error())
+	}
+	if len(errs) > 0 {
+		return fmt.Errorf("mcp: tighten permissions for bot %s: %s", botID, strings.Join(errs, "; "))
+	}
+	return nil
+}
+
+// TightenBotStorePermissions 扫描存量 data/mcp/*/servers.json 及其父目录并收紧权限
+// （目录 0700、文件 0600），用于进程启动时修复历史宽权限文件。跳过符号链接。
+func TightenBotStorePermissions() error {
+	return tightenBotStorePermissionsAt(botStoreBaseDir())
+}
+
+func tightenBotStorePermissionsAt(baseDir string) error {
+	info, err := os.Lstat(baseDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return nil
+	}
+	var errs []string
+	if err := chmodNonSymlink(baseDir, botStoreDirMode); err != nil {
+		errs = append(errs, err.Error())
+	}
+	entries, err := os.ReadDir(baseDir)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		subDir := filepath.Join(baseDir, entry.Name())
+		subInfo, err := os.Lstat(subDir)
+		if err != nil {
+			errs = append(errs, err.Error())
+			continue
+		}
+		if subInfo.Mode()&os.ModeSymlink != 0 || !subInfo.IsDir() {
+			continue
+		}
+		if err := chmodNonSymlink(subDir, botStoreDirMode); err != nil {
+			errs = append(errs, err.Error())
+		}
+		filePath := filepath.Join(subDir, "servers.json")
+		if err := chmodNonSymlink(filePath, botStoreFileMode); err != nil {
+			errs = append(errs, err.Error())
+		}
+	}
+	if len(errs) > 0 {
+		return fmt.Errorf("mcp: tighten bot store permissions: %s", strings.Join(errs, "; "))
+	}
+	return nil
 }
 
 // LoadBotServers 从文件加载 MCP 服务器列表。文件不存在时返回空切片。
 func LoadBotServers(botID string) ([]BotServerEntry, error) {
+	if err := validateBotIDSegment(botID); err != nil {
+		return nil, err
+	}
 	path := BotStoreFile(botID)
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -56,10 +176,19 @@ func LoadBotServers(botID string) ([]BotServerEntry, error) {
 	return servers, nil
 }
 
-// SaveBotServers 将 MCP 服务器列表保存到文件。
+// SaveBotServers 将 MCP 服务器列表保存到文件（0700 目录 + 0600 原子落盘）。
 func SaveBotServers(botID string, servers []BotServerEntry) error {
+	if err := validateBotIDSegment(botID); err != nil {
+		return err
+	}
 	path := BotStoreFile(botID)
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, botStoreDirMode); err != nil {
+		return err
+	}
+	// MkdirAll 不会修改已存在目录的权限，显式收紧父目录与根目录。
+	_ = chmodNonSymlink(botStoreBaseDir(), botStoreDirMode)
+	if err := chmodNonSymlink(dir, botStoreDirMode); err != nil {
 		return err
 	}
 	if servers == nil {
@@ -69,7 +198,39 @@ func SaveBotServers(botID string, servers []BotServerEntry) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, data, 0o644)
+	// 使用同目录临时文件（0600）+ Rename 原子写盘，避免覆写存量 0644 文件时残留宽权限，
+	// 也防止进程崩溃时留下半截 JSON。
+	tmp, err := os.CreateTemp(dir, ".servers-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if err := tmp.Chmod(botStoreFileMode); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return chmodNonSymlink(path, botStoreFileMode)
 }
 
 // NormalizeTransport 将 UI/配置中的 type 映射为 Manager 支持的 transport。

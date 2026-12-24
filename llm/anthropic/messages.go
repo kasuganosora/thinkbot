@@ -383,7 +383,9 @@ func anthropicErrorToLLMError(apiErr *APIError, statusCode int, headers http.Hea
 		opts = append(opts, llm.WithRetryAfter(delay))
 	}
 
-	return llm.NewLLMError(reason, "anthropic", apiErr.Message, opts...)
+	le := llm.NewLLMError(reason, "anthropic", apiErr.Message, opts...)
+	le.ToolSchemaRejected = llm.DetectToolSchemaRejection(statusCode, llm.ProviderErrorFields{Type: apiErr.Type}, []byte(apiErr.Message))
+	return le
 }
 
 // anthropicErrorTypeToReason maps an Anthropic error type + HTTP status to an llm.ErrorReason.

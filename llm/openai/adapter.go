@@ -119,15 +119,14 @@ func (c *Client) DoStream(ctx context.Context, params llm.GenerateParams) (*llm.
 				}
 				return false
 			}
-			var input any
-			if args != "" {
-				_ = json.Unmarshal([]byte(args), &input)
-			}
+			input, rawArgs, parseErr := llm.ParseToolCallArgs(args)
 			send(&llm.ToolInputEndPart{ID: key})
 			send(&llm.StreamToolCallPart{
-				ToolCallID: key,
-				ToolName:   name,
-				Input:      input,
+				ToolCallID:     key,
+				ToolName:       name,
+				Input:          input,
+				RawArguments:   rawArgs,
+				ArgsParseError: parseErr,
 			})
 			toolPartsEmitted++
 			rememberToolIDs(emittedToolIDs, callID, itemID, key)
@@ -688,18 +687,17 @@ func openAIResponseToResult(resp *Response, provider, fallbackModel string) *llm
 			}
 		case TypeFunctionCall:
 			hasFunctionCall = true
-			var input any
-			if item.Arguments != "" {
-				_ = json.Unmarshal([]byte(item.Arguments), &input)
-			}
+			input, rawArgs, parseErr := llm.ParseToolCallArgs(item.Arguments)
 			callID := item.CallID
 			if callID == "" {
 				callID = item.ID
 			}
 			result.ToolCalls = append(result.ToolCalls, llm.ToolCall{
-				ToolCallID: callID,
-				ToolName:   item.Name,
-				Input:      input,
+				ToolCallID:     callID,
+				ToolName:       item.Name,
+				Input:          input,
+				RawArguments:   rawArgs,
+				ArgsParseError: parseErr,
 			})
 		}
 	}

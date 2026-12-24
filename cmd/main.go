@@ -20,6 +20,7 @@ import (
 	"github.com/kasuganosora/thinkbot/db"
 	"github.com/kasuganosora/thinkbot/identity"
 	"github.com/kasuganosora/thinkbot/internal/singleinst"
+	"github.com/kasuganosora/thinkbot/mcp"
 	"github.com/kasuganosora/thinkbot/sandbox"
 	"github.com/kasuganosora/thinkbot/stats"
 	"github.com/kasuganosora/thinkbot/util/log"
@@ -79,6 +80,9 @@ func main() {
 	config.SetLogLevelApplier(log.SetLevel)
 
 	log.Logger.Infow("starting thinkbot")
+	if err := mcp.TightenBotStorePermissions(); err != nil {
+		log.Logger.Warnw("failed to tighten MCP store permissions on startup", "err", err)
+	}
 
 	app := fx.New(
 		// 提供日志（使用已配置的全局 logger，统一输出到 stdout/stderr/file）

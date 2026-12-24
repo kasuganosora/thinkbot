@@ -48,6 +48,9 @@ type ToolGuardConfig struct {
 	// MaxConsecutiveFailures: consecutive failures of one tool before it is
 	// blocked for the rest of the run (default 5).
 	MaxConsecutiveFailures int
+	// MaxParseErrors: consecutive malformed-JSON argument attempts for one tool
+	// before tool_guard disables it for the rest of the run (default 2).
+	MaxParseErrors int
 	// PerToolMaxFailures overrides MaxConsecutiveFailures for specific tools
 	// (defaults: exec-like tools 8, since non-zero exits are often expected).
 	PerToolMaxFailures map[string]int
@@ -63,6 +66,7 @@ func DefaultToolGuardConfig() ToolGuardConfig {
 	return ToolGuardConfig{
 		MaxIdenticalCalls:      3,
 		MaxConsecutiveFailures: 5,
+		MaxParseErrors:         2,
 		PerToolMaxFailures: map[string]int{
 			"exec": 8, "sandbox_exec": 8, "run_code": 8, "shell": 8,
 			"sandbox_session_spawn": 8, "session_spawn": 8,
@@ -92,6 +96,9 @@ func (c ToolGuardConfig) withDefaults() ToolGuardConfig {
 	}
 	if c.MaxConsecutiveFailures <= 0 {
 		c.MaxConsecutiveFailures = d.MaxConsecutiveFailures
+	}
+	if c.MaxParseErrors <= 0 {
+		c.MaxParseErrors = d.MaxParseErrors
 	}
 	merged := make(map[string]int, len(d.PerToolMaxFailures)+len(c.PerToolMaxFailures))
 	for k, v := range d.PerToolMaxFailures {
@@ -146,6 +153,7 @@ type toolGuard struct {
 	lastTool     string
 	streak       int // consecutive calls of lastTool
 	failures     map[string]int
+	parseErrors  map[string]int
 	blocked      map[string]bool
 	blockedCalls int
 }
@@ -170,10 +178,11 @@ func withToolGuard(ctx context.Context, cfg *OrchestrateConfig) context.Context 
 		return context.WithValue(ctx, toolGuardKey{}, (*toolGuard)(nil))
 	}
 	g := &toolGuard{
-		cfg:      gc,
-		exempt:   make(map[string]bool, len(gc.Exempt)),
-		failures: make(map[string]int),
-		blocked:  make(map[string]bool),
+		cfg:         gc,
+		exempt:      make(map[string]bool, len(gc.Exempt)),
+		failures:    make(map[string]int),
+		parseErrors: make(map[string]int),
+		blocked:     make(map[string]bool),
 	}
 	for _, n := range gc.Exempt {
 		g.exempt[guardToolKey(n)] = true
@@ -187,6 +196,9 @@ func toolGuardFrom(ctx context.Context) *toolGuard {
 }
 
 func guardCallSignature(tc ToolCall) string {
+	if tc.ArgsParseError != "" {
+		return tc.ToolName + "\x00parse_err\x00" + strings.TrimSpace(tc.RawArguments)
+	}
 	var args string
 	switch in := tc.Input.(type) {
 	case nil:
@@ -245,11 +257,14 @@ func (g *toolGuard) maxFailures(tool string) int {
 // signatures already admitted in this step (identical parallel calls count).
 // Returns a non-empty refusal when the call must not run.
 func (g *toolGuard) precheck(tc ToolCall, seen map[string]int) string {
-	if g == nil || g.exempt[guardToolKey(tc.ToolName)] {
+	if g == nil {
 		return ""
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	if g.exempt[guardToolKey(tc.ToolName)] {
+		return ""
+	}
 	if g.blocked[tc.ToolName] {
 		g.blockedCalls++
 		return fmt.Sprintf("[tool guard] %s is disabled for the rest of this turn: it failed %d times in a row. "+
@@ -271,6 +286,32 @@ func (g *toolGuard) precheck(tc ToolCall, seen map[string]int) string {
 	return ""
 }
 
+// recordParseError records a malformed-JSON argument error for toolName and
+// disables the tool for the rest of the turn once consecutive parse errors
+// reach cfg.MaxParseErrors (default 2). Returns an optional guard notice.
+func (g *toolGuard) recordParseError(toolName string) string {
+	if g == nil {
+		return ""
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.exempt[guardToolKey(toolName)] {
+		return ""
+	}
+	g.parseErrors[toolName]++
+	g.failures[toolName]++
+	maxPE := g.cfg.MaxParseErrors
+	if maxPE <= 0 {
+		maxPE = 2
+	}
+	if g.parseErrors[toolName] >= maxPE {
+		g.blocked[toolName] = true
+		return fmt.Sprintf("[tool guard] %s produced invalid JSON arguments %d times in a row, so it is disabled for the rest of this turn. "+
+			"Stop retrying malformed calls: change approach or explain the problem to the user.", toolName, g.parseErrors[toolName])
+	}
+	return ""
+}
+
 // record updates the state with executed results and returns a notice to
 // append to each result ("" = none). Blocked calls (refusals) are skipped.
 func (g *toolGuard) record(calls []ToolCall, results []ToolResultPart, refused []bool) []string {
@@ -281,7 +322,14 @@ func (g *toolGuard) record(calls []ToolCall, results []ToolResultPart, refused [
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	for i, tc := range calls {
-		if i >= len(results) || refused[i] || g.exempt[guardToolKey(tc.ToolName)] {
+		if i >= len(results) || refused[i] {
+			continue
+		}
+		// Any valid-argument invocation clears the consecutive JSON parse-error streak.
+		if tc.ArgsParseError == "" {
+			g.parseErrors[tc.ToolName] = 0
+		}
+		if g.exempt[guardToolKey(tc.ToolName)] {
 			continue
 		}
 		var notes []string

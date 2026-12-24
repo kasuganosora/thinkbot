@@ -352,53 +352,11 @@ func HasFailedNode(wf *Workflow) bool {
 // 上游结果聚合
 // ============================================================================
 
-// maxUpstreamContextChars 单节点注入上游结果的最大字符数。
-const maxUpstreamContextChars = 8000
-
-// BuildUpstreamContext 为指定节点构建上游结果上下文。
-// 将已完成依赖节点的产物聚合为 SubAgent 输入前缀，
-// 使 LLM 能引用上游产出提高输出质量。
-//
-// 设计原则：
-//   - 每个上游节点标注"节点名称 + 产出摘要"
-//   - 总长度超过 maxUpstreamContextChars 时截断
-//   - 未完成的依赖不包含（运行时自然为空）
+// BuildUpstreamContext 为指定节点构建结构化紧凑上游账本上下文。
+// 按 DAG 传递依赖（直接依赖 → 传递依赖 → 其它已结束节点）分级渲染元数据头与随机定界符
+// 围栏摘录，总预算严格锁定在 maxUpstreamContextChars（8000 rune）以内，且不截断 [Your Task]。
 func BuildUpstreamContext(wf *Workflow, node *DAGNode) string {
-	if len(node.Dependencies) == 0 {
-		return ""
-	}
-
-	var sb strings.Builder
-	sb.WriteString("[Upstream Task Results]\n")
-	totalChars := 0
-	included := 0
-
-	for _, depID := range node.Dependencies {
-		dep, ok := wf.GetNode(depID)
-		if !ok || dep.Status != NodeCompleted || dep.Result == "" {
-			continue
-		}
-		if totalChars >= maxUpstreamContextChars {
-			fmt.Fprintf(&sb, "\n... (%d more upstream node results omitted)\n", len(node.Dependencies)-included)
-			break
-		}
-		line := fmt.Sprintf("%s(%s): %s\n", dep.ID, dep.Name, strings.TrimSpace(dep.Result))
-		// 单个上游结果限制 4000 字符
-		if len(line) > 4000 {
-			line = line[:3997] + "...\n"
-		}
-		sb.WriteString(line)
-		totalChars += len(line)
-		included++
-	}
-
-	if included == 0 {
-		return ""
-	}
-
-	sb.WriteString("\n[Your Task]\n")
-	sb.WriteString(node.Task)
-	return sb.String()
+	return buildUpstreamLedger(wf, node)
 }
 
 // ============================================================================
@@ -456,8 +414,14 @@ func (wf *Workflow) ReplaceNodeWithSubgraph(oldID string, sub []*DAGNode) error 
 		// 向后兼容所需）——于是自愈一趟反而把档位从 readonly 放宽成 full，
 		// 属于安全倒退：一次失败修复让节点拿到了它原本不该有的 exec/删除能力。
 		//
-		// 子图是同一任务拆细而来，权限面理应一致，不能被自愈放大。
-		rn.ToolProfile = old.ToolProfile
+		// 子图是同一任务拆细而来，权限面最多与原节点一致，允许收窄但绝不允许被自愈放大。
+		rn.ToolProfile = clampToolProfile(sn.ToolProfile, old.ToolProfile)
+		if len(rn.WriteScope) == 0 && len(old.WriteScope) > 0 {
+			rn.WriteScope = append([]string(nil), old.WriteScope...)
+		}
+		if len(rn.Skills) == 0 && len(old.Skills) > 0 {
+			rn.Skills = append([]string(nil), old.Skills...)
+		}
 
 		rn.Dependencies = make([]string, len(sn.Dependencies))
 		for j, dep := range sn.Dependencies {
@@ -534,7 +498,7 @@ func (wf *Workflow) ReplaceNodeWithSubgraph(oldID string, sub []*DAGNode) error 
 		}
 	}
 
-	// 6. 从 Nodes 移除 old，插入 renamed。
+	// 6. 从 Nodes 移除 old，插入 renamed，并同步把 GoalMode Feedback 边中的 oldID 重映射为子图叶子。
 	newNodes := make([]*DAGNode, 0, len(wf.Nodes)+len(renamed))
 	for _, n := range wf.Nodes {
 		if n.ID == oldID {
@@ -543,6 +507,37 @@ func (wf *Workflow) ReplaceNodeWithSubgraph(oldID string, sub []*DAGNode) error 
 		newNodes = append(newNodes, n)
 	}
 	newNodes = append(newNodes, renamed...)
+	for _, n := range newNodes {
+		if len(n.Feedback) == 0 {
+			continue
+		}
+		remapped := false
+		seen := make(map[string]struct{}, len(n.Feedback)+len(leaves))
+		nextFB := make([]string, 0, len(n.Feedback)+len(leaves))
+		for _, fid := range n.Feedback {
+			if fid == oldID {
+				remapped = true
+				for _, leaf := range leaves {
+					if _, dup := seen[leaf]; !dup {
+						seen[leaf] = struct{}{}
+						nextFB = append(nextFB, leaf)
+					}
+				}
+				continue
+			}
+			if mapped, ok := idMap[fid]; ok {
+				remapped = true
+				fid = mapped
+			}
+			if _, dup := seen[fid]; !dup {
+				seen[fid] = struct{}{}
+				nextFB = append(nextFB, fid)
+			}
+		}
+		if remapped {
+			n.Feedback = nextFB
+		}
+	}
 	wf.Nodes = newNodes
 
 	// 7. 校验 + 重建索引 + 重编译（刷新调度缓存）。

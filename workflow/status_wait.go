@@ -106,7 +106,22 @@ type waitStatusResult struct {
 	Hint string `json:"hint,omitempty"`
 }
 
-// waitForTerminal 阻塞轮询工作流状态，直到进入终态、超时或 ctx 被取消。
+func pausedOrWaitingHint(status WorkflowStatus) (string, bool) {
+	switch status {
+	case WorkflowPaused:
+		return "The task has been paused. Do NOT call task again (that would start a NEW task). " +
+			"Tell the user the task is paused; it can be resumed or steered via task_control, " +
+			"and when it later finishes its result will be delivered back to this conversation automatically.", true
+	case WorkflowAwaitingInput:
+		return "The task is suspended awaiting user input (see pendingInput). Do NOT call task again (that would start a NEW task). " +
+			"Relay the pending question and options to the user; if they answer via an interactive card it resumes automatically, " +
+			"and if they reply in chat text, submit their reply via task_control with action=\"answer\" (using message and/or selectedIds).", true
+	default:
+		return "", false
+	}
+}
+
+// waitForTerminal 阻塞轮询工作流状态，直到进入终态、暂停/等待输入、超时或 ctx 被取消。
 //
 // timeout <= 0 时使用 statusWaitDefaultTimeout；超过 statusWaitMaxTimeout 会被截断。
 // onProgress 非 nil 时会在每次轮询后回调，用于把等待进度推送给前端（避免界面看起来卡死）。
@@ -129,7 +144,7 @@ func waitForTerminal(
 
 	start := time.Now()
 
-	// 先查一次：工作流可能已经结束，此时不该白等一个轮询间隔。
+	// 先查一次：工作流可能已经结束或已暂停，此时不该白等一个轮询间隔。
 	st, err := mgr.GetStatus(wfID)
 	if err != nil {
 		return nil, err
@@ -140,6 +155,15 @@ func waitForTerminal(
 		return &waitStatusResult{
 			StatusResult: st,
 			Waited:       time.Since(start).Truncate(time.Second).String(),
+		}, nil
+	}
+	if hint, stopWait := pausedOrWaitingHint(st.Status); stopWait {
+		// 非终态暂停/等待用户输入：不调用 markDelivered，释放当前对话回合；
+		// 后续恢复跑完进入终态时仍能正常经 tryDeliverToAgent 自动续跑。
+		return &waitStatusResult{
+			StatusResult: st,
+			Waited:       time.Since(start).Truncate(time.Second).String(),
+			Hint:         hint,
 		}, nil
 	}
 
@@ -182,6 +206,13 @@ func waitForTerminal(
 				return &waitStatusResult{
 					StatusResult: st,
 					Waited:       time.Since(start).Truncate(time.Second).String(),
+				}, nil
+			}
+			if hint, stopWait := pausedOrWaitingHint(st.Status); stopWait {
+				return &waitStatusResult{
+					StatusResult: st,
+					Waited:       time.Since(start).Truncate(time.Second).String(),
+					Hint:         hint,
 				}, nil
 			}
 			if onProgress != nil {

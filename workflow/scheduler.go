@@ -4,8 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
@@ -46,6 +49,19 @@ type NodeExecutor interface {
 // 直接返回，让闭环继续。
 var errGoalFeedback = errors.New("goal-mode feedback loop")
 
+const (
+	// defaultMaxTotalNodeAttempts 单个节点跨多次 Resume / Recover 允许的累计执行尝试硬上限。
+	// 仅在用户显式发起单节点 ActionRetry 时归零重授额度。
+	defaultMaxTotalNodeAttempts = 12
+
+	// reviewStallMinRunes 启用模糊 bigram 雷同检测的最短反馈 rune 数；
+	// 短字符串仅在精确相等时判雷同，避免诸如 "iteration 1 fail" vs "iteration 2 fail" 误判。
+	reviewStallMinRunes = 24
+
+	// reviewStallNudge 审查自循环首次检测到相邻意见实质雷同时，注入下轮修订任务的英文破局提示。
+	reviewStallNudge = "[Stall Warning] The reviewer reported essentially the same blocking issue as the previous iteration. Stop repeating your previous edit approach: first inspect the actual files or run verification commands to verify the root cause, then apply a targeted fix."
+)
+
 // Scheduler 执行单个工作流的 DAG 调度。
 type Scheduler struct {
 	wf          *Workflow
@@ -54,19 +70,28 @@ type Scheduler struct {
 	ec          EngineConfig
 	maxParallel int
 	tracer      trace.Tracer
-	logger      *zap.SugaredLogger
-	emitter     *outbound.EventEmitter // 可为 nil
-	metrics     *ManagerMetrics        // 可为 nil（测试时）
+	logger     *zap.SugaredLogger
+	emitter    *outbound.EventEmitter // 可为 nil
+	eventStore EventStore             // 可为 nil（独立单测模式）
+	metrics    *ManagerMetrics        // 可为 nil（测试时）
 
 	// 自愈：失败节点根因诊断 + 局部重分析。nil 表示关闭自愈（测试/轻量场景）。
 	analyzer *Analyzer
 	// healCache 按 nodeID 缓存诊断结论与细化次数，避免同一节点被反复诊断/无限细化。
 	healCache sync.Map // nodeID -> healCacheEntry
 
-	mu         sync.Mutex    // 保护 wf.Nodes 状态读写
-	sem        chan struct{} // 并发限流 semaphore
-	terminate  chan struct{} // 终止信号（close to broadcast）
-	terminated bool
+	mu            sync.Mutex          // 保护 wf.Nodes、inFlight、inFlightIDs 与 resources 状态读写
+	inFlight      int                 // 当前在途节点数（与 resources 同受 mu 保护，原子分配槽位）
+	inFlightIDs   map[string]struct{} // 当前已派发尚未 releaseSlot 的节点集合（防重复派发）
+	resources     resourceLedger      // 共享工作区读写锁账本（零值可用，受 mu 保护）
+	slotFreed     chan struct{}       // 节点结束释放槽位/资源锁后立即唤醒主循环（缓冲 1）
+	pauseCh       chan struct{}       // 优雅暂停信号（close to broadcast，不取消在途节点 ctx）
+	paused        bool
+	awaitCh       chan struct{} // 节点触发 ask_user_input 挂起信号（close to broadcast）
+	awaitingInput bool
+	abortForSteer bool          // Force=true 的 Steer 中断在途节点时置位：不按 terminated 终结
+	terminate     chan struct{} // 终止信号（close to broadcast）
+	terminated    bool
 
 	// 上游配额熔断（详见 quota_break.go）。
 	// 与 terminate 刻意分开：terminated 语义是「用户主动终止」，会把节点设为 skipped、
@@ -119,14 +144,22 @@ func NewScheduler(wf *Workflow, executor NodeExecutor, repo *Repository, cfg Sch
 		emitter:       emitter,
 		metrics:       metrics,
 		analyzer:      analyzer,
-		sem:           make(chan struct{}, maxParallel),
+		inFlightIDs:   make(map[string]struct{}),
+		slotFreed:     make(chan struct{}, 1),
+		pauseCh:       make(chan struct{}),
+		awaitCh:       make(chan struct{}),
 		terminate:     make(chan struct{}),
 		quotaBreakCh:  make(chan struct{}),
 		retryRequests: make(chan string, 16),
 	}
 }
 
-// Run 阻塞执行工作流直到所有节点到达终态，或被 Terminate。
+// SetEventStore 注入持久化事件存储（由 Manager.runScheduler 装配）。
+func (s *Scheduler) SetEventStore(es EventStore) {
+	s.eventStore = es
+}
+
+// Run 阻塞执行工作流直到所有节点到达终态，或被 Pause / Terminate。
 // 返回最终的工作流状态。
 func (s *Scheduler) Run(ctx context.Context) WorkflowStatus {
 	// 把 workflow_id 注入 ctx，使下游 Executor 的日志能关联到具体工作流。
@@ -163,7 +196,7 @@ func (s *Scheduler) Run(ctx context.Context) WorkflowStatus {
 
 	// 发布工作流开始执行事件
 	if !stopped {
-		s.emitter.Emit(ctx, outbound.EventWorkflowRunning, s.wf.ID, map[string]any{
+		s.emitNodeEvent(ctx, outbound.EventWorkflowRunning, map[string]any{
 			"node_count":   len(s.wf.Nodes),
 			"max_parallel": s.maxParallel,
 		})
@@ -186,6 +219,11 @@ func (s *Scheduler) Run(ctx context.Context) WorkflowStatus {
 			break
 		}
 
+		// 检查优雅暂停或节点主动提问挂起：停止派发新节点，跳出循环等待在途节点自然落盘。
+		if s.isPaused() || s.isAwaitingInput() {
+			break
+		}
+
 		// 配额熔断：一旦运行期间触发，立即收尾（节点已退回 pending 等待恢复，
 		// 不应再被主循环挑出来反复执行）。最终态由下方配额分支统一置 interrupted。
 		if s.quotaBroken() {
@@ -203,28 +241,39 @@ func (s *Scheduler) Run(ctx context.Context) WorkflowStatus {
 		// 处理手动重试请求
 		s.drainRetryRequests()
 
-		// 获取就绪节点并启动执行
+		// 在同一把锁内原子判定并发槽位与工作区读写锁：
+		// 未选中的就绪节点保持 NodePending，绝不提前标记 NodeReady 或占锁等槽位。
 		s.mu.Lock()
-		ready := ReadyNodes(s.wf)
-		for _, node := range ready {
-			node.Status = NodeReady
+		var dispatched []*DAGNode
+		if !s.terminated && !s.paused && !s.awaitingInput && !s.quotaTripped {
+			dispatched = s.dispatchReadyLocked()
 		}
 		s.mu.Unlock()
 
-		for _, node := range ready {
+		for _, node := range dispatched {
+			node := node
 			s.wg.Go(func() {
+				defer s.releaseSlot(node.ID)
 				s.runNode(ctx, node)
 			})
 		}
 
-		// 等待下一轮检查
+		// 等待下一轮检查（任一节点释放槽位/资源锁时会通过 slotFreed 立即唤醒）
 		select {
 		case <-ctx.Done():
-			s.handleTerminate()
+			if !s.isAbortForSteer() {
+				s.handleTerminate()
+			}
 			goto done
 		case <-s.terminate:
 			s.handleTerminate()
 			goto done
+		case <-s.pauseCh:
+			goto done
+		case <-s.awaitCh:
+			goto done
+		case <-s.slotFreed:
+			// 立即尝试派发被阻塞的下一个就绪节点
 		case <-ticker.C:
 			// 继续循环
 		}
@@ -233,11 +282,32 @@ func (s *Scheduler) Run(ctx context.Context) WorkflowStatus {
 done:
 	s.wg.Wait()
 
+	// Force=true 的 Steer 取消了 bgCtx：将所有仍在途/被取消的未完成节点通过 PR 3
+	// markInterrupted 打标记录 PriorWrites 并退回 NodePending，随后以 WorkflowPaused 收尾。
+	if s.isAbortForSteer() && !s.isTerminated() {
+		now := time.Now()
+		s.mu.Lock()
+		for _, n := range s.wf.Nodes {
+			if n == nil || n.Status.IsTerminal() {
+				continue
+			}
+			if n.Status == NodeRunning || n.Status == NodeReviewing {
+				markInterrupted(n, now)
+			}
+			n.Status = NodePending
+			n.Error = ""
+			n.StartedAt = nil
+			n.CompletedAt = nil
+		}
+		s.mu.Unlock()
+	}
+
 	// 配额熔断：运行期间触发过 → 整条工作流置 interrupted 并写回恢复时刻，
 	// 由 Manager 的配额看门狗到点自动续跑；已完成节点的产物完整保留。
 	// 熔断次数耗尽（QuotaBreaks > 上限）→ 按失败收尾。
 	var finalStatus WorkflowStatus
-	if s.quotaBroken() {
+	quotaBroken := s.quotaBroken()
+	if quotaBroken {
 		if s.applyQuotaBreak() {
 			finalStatus = WorkflowInterrupted
 		} else {
@@ -247,8 +317,19 @@ done:
 		finalStatus = s.computeFinalStatus()
 	}
 	s.mu.Lock()
-	finishedAt := time.Now()
-	s.wf.FinishedAt = &finishedAt
+	if quotaBroken && finalStatus != WorkflowInterrupted {
+		s.wf.Caveats = computeWorkflowCaveats(s.wf)
+	}
+	if finalStatus != WorkflowAwaitingInput {
+		s.wf.PendingInput = nil
+		s.wf.PendingInputQueue = nil
+	}
+	if finalStatus.IsTerminal() {
+		finishedAt := time.Now()
+		s.wf.FinishedAt = &finishedAt
+	} else {
+		s.wf.FinishedAt = nil
+	}
 	s.wf.Status = finalStatus
 	s.mu.Unlock()
 	s.persist()
@@ -256,6 +337,89 @@ done:
 	span.SetAttributes(attribute.String("workflow.final_status", string(finalStatus)))
 	logger.Infow("scheduler finished", "status", finalStatus)
 	return finalStatus
+}
+
+// dispatchReadyLocked 在持有 s.mu 的前提下原子选取可并发执行的就绪节点。
+//
+// 不变量：
+//   - 同时满足 inFlight < maxParallel、未在途且资源锁不冲突时，才分配槽位、登记资源锁并置 NodeReady；
+//   - 未选中的节点保持 NodePending；
+//   - 若已有写节点被在途锁阻塞，或本轮遍历中写节点因读锁等待，禁止新读节点插队启动（防止写节点饥饿）。
+func (s *Scheduler) dispatchReadyLocked() []*DAGNode {
+	maxParallel := s.maxParallel
+	if maxParallel <= 0 {
+		maxParallel = 3
+	}
+	if s.inFlight >= maxParallel {
+		return nil
+	}
+	ready := ReadyNodes(s.wf)
+	if len(ready) == 0 {
+		return nil
+	}
+	if s.inFlightIDs == nil {
+		s.inFlightIDs = make(map[string]struct{})
+	}
+	serialize := !s.ec.DisableWriteSerialization
+	dispatched := make([]*DAGNode, 0, len(ready))
+	writerWaiting := false
+	if serialize && s.resources.activeCount() > 0 {
+		for _, node := range ready {
+			if _, active := s.inFlightIDs[node.ID]; active {
+				continue
+			}
+			claim := classifyNodeResources(node)
+			if claim.isWrite && !s.resources.canAcquire(node.ID, claim) {
+				writerWaiting = true
+				break
+			}
+		}
+	}
+
+	for _, node := range ready {
+		if s.inFlight >= maxParallel {
+			break
+		}
+		if _, active := s.inFlightIDs[node.ID]; active {
+			continue
+		}
+		if serialize {
+			claim := classifyNodeResources(node)
+			if !claim.isWrite && writerWaiting {
+				continue
+			}
+			if !s.resources.canAcquire(node.ID, claim) {
+				if claim.isWrite {
+					writerWaiting = true
+				}
+				continue
+			}
+			s.resources.acquire(node.ID, claim)
+		}
+		node.Status = NodeReady
+		s.inFlightIDs[node.ID] = struct{}{}
+		s.inFlight++
+		dispatched = append(dispatched, node)
+	}
+	return dispatched
+}
+
+// releaseSlot 释放节点占用的并发槽位与工作区资源锁，并通知主调度循环立即重试派发。
+func (s *Scheduler) releaseSlot(nodeID string) {
+	s.mu.Lock()
+	s.resources.release(nodeID)
+	delete(s.inFlightIDs, nodeID)
+	if s.inFlight > 0 {
+		s.inFlight--
+	}
+	s.mu.Unlock()
+
+	if s.slotFreed != nil {
+		select {
+		case s.slotFreed <- struct{}{}:
+		default:
+		}
+	}
 }
 
 // runNode 执行单个节点的完整生命周期：
@@ -283,24 +447,13 @@ func (s *Scheduler) runNode(ctx context.Context, node *DAGNode) {
 		s.detectAndReportWriteConflicts(ctx, node)
 	}()
 
-	if s.isTerminated() {
-		return
-	}
-
-	// 获取 semaphore
-	select {
-	case s.sem <- struct{}{}:
-		defer func() { <-s.sem }()
-	case <-s.terminate:
-		return
-	case <-ctx.Done():
+	if s.isStoppedOrAborted() || ctx.Err() != nil {
 		return
 	}
 
 	s.mu.Lock()
-	// 再次检查终止状态，防止 handleTerminate 在 isTerminated() 检查
-	// 和获取 semaphore 之间的窗口期已将节点设为 NodeSkipped。
-	if s.terminated {
+	// 再次检查终止或强制重规划中断状态，防止窗口期内已被接管。
+	if s.terminated || s.abortForSteer {
 		s.mu.Unlock()
 		return
 	}
@@ -332,10 +485,11 @@ func (s *Scheduler) runNode(ctx context.Context, node *DAGNode) {
 	var result string
 	var lastErr error
 
-	// 目标模式闭环：若本节点被上一轮 review 打回了修复意见（LoopFeedback），
-	// 则带反馈重新执行；否则走普通执行。读取后立即清空，避免影响后续重试。
+	// 目标模式闭环或 reviewLoop 提问恢复：若本节点携带修复意见（LoopFeedback），
+	// 则带反馈重新执行；保留已有的 node.Result（GoalMode 回退已清空 Result=""，而审查期挂起恢复保留原产出）。
 	s.mu.Lock()
 	loopFb := node.LoopFeedback
+	prevRes := node.Result
 	node.LoopFeedback = ""
 	s.mu.Unlock()
 
@@ -344,6 +498,9 @@ func (s *Scheduler) runNode(ctx context.Context, node *DAGNode) {
 		// 配额耗尽（429/403 + 额度用尽特征）在窗口重置前重试必然失败且会加重限流，
 		// 立即放弃，交予断路器统一处理；其它错误按默认指数退避重试。
 		ShouldRetry: func(attempt int, err error) bool {
+			if s.isStoppedOrAborted() {
+				return false
+			}
 			// 确定性失败（额度耗尽 / GLM 1214 上下文超长 / subagent 硬上限被强杀 /
 			// 主 Agent 墙钟硬上限）重试必然再次失败，立即放弃交由上层按失败收尾，
 			// 避免 3×30m=90min 雪崩把工作流卡在 running。
@@ -387,28 +544,66 @@ func (s *Scheduler) runNode(ctx context.Context, node *DAGNode) {
 			))
 		},
 	}, func(ctx context.Context) error {
-		if s.isTerminated() {
-			return errs.New("workflow terminated")
+		if s.isStoppedOrAborted() {
+			return errs.New("workflow stopped")
 		}
-		// 注入上游结果上下文（编译后的 Workflow 自动生效）
-		// 注意：不修改 node.Task 以避免重试时累加
+		// 在锁内校验跨 Resume 累计尝试硬上限并读取上游结果、原始任务、中断标记与历史写入，
+		// 避免无锁原地修改 node.Task 与并发 persist()/cloneWorkflow 发生 data race，
+		// 也避免把大段上下文或对账提示误持久化回 node.Task。
+		attemptLimit := s.maxTotalNodeAttempts()
+		s.mu.Lock()
+		if attemptLimit > 0 && node.TotalAttempts >= attemptLimit {
+			attempts := node.TotalAttempts
+			s.mu.Unlock()
+			return errs.Wrapf(errNodeAttemptBudgetExhausted,
+				"node %q reached cumulative attempt limit (%d/%d); retry this node explicitly to reset budget",
+				node.ID, attempts, attemptLimit)
+		}
+		node.TotalAttempts++
 		taskContext := BuildUpstreamContext(s.wf, node)
-		effectiveTask := node.Task
-		if taskContext != "" {
-			effectiveTask = taskContext
-		}
-		// 用含上游上下文的临时 task 执行，不改变 node 本身
 		originalTask := node.Task
-		node.Task = effectiveTask
+		interruptedRuns := node.InterruptedRuns
+		var interruptedAt *time.Time
+		if node.InterruptedAt != nil {
+			t := *node.InterruptedAt
+			interruptedAt = &t
+		}
+		priorWrites := effectivePriorWrites(node)
+		s.mu.Unlock()
+
+		reconcileNotice := buildReconciliationNotice(interruptedRuns, interruptedAt, priorWrites, originalTask, taskContext)
+		s.mu.Lock()
+		goalMaxIter := s.effectiveGoalMaxIterationsLocked()
+		finalNotice := buildFinalAttemptNotice(s.wf, node, 0, goalMaxIter)
+		nodeAnswers := s.snapshotNodeUserAnswersLocked(node.ID)
+		s.mu.Unlock()
+		answersNotice := buildUserAnswersNotice(node.ID, nodeAnswers, originalTask, taskContext)
+		combinedNotice := joinPromptNotices(reconcileNotice, answersNotice, finalNotice)
+		effectiveTask := assembleNodeTask(taskContext, combinedNotice, originalTask)
+
+		execNode := s.nodeExecCopy(node, effectiveTask)
+		baseExecCtx, flushed := s.withNodeWriteFlush(s.withNodeOutputReader(ctx), node)
+		nodeExecCtx, suspendNode := context.WithCancel(baseExecCtx)
+		trap := newNodeInputTrap(suspendNode)
+		nodeExecCtx = withNodeUserAnswers(withNodeInputTrap(nodeExecCtx, trap), nodeAnswers)
+
 		var execResult string
 		var err error
 		if loopFb != "" {
-			// 目标模式闭环：带上一轮审查意见重跑（prevResult 传空，意见即修复依据）
-			execResult, err = s.executor.ExecuteWithFeedback(ctx, node, "", loopFb)
+			execResult, err = s.executor.ExecuteWithFeedback(nodeExecCtx, execNode, prevRes, loopFb)
 		} else {
-			execResult, err = s.executor.Execute(ctx, node)
+			execResult, err = s.executor.Execute(nodeExecCtx, execNode)
 		}
-		node.Task = originalTask // 恢复原始 task
+		suspendNode()
+		if !flushed.Load() {
+			s.syncExecNodeWrites(node, execNode)
+		}
+		// 最优先检查上下文陷阱：ask_user_input 主动取消子 ctx 使 DelegateStream 退出，
+		// 绝不能将其当作节点失败或触发重试。
+		if trapReq := trap.Request(); trapReq != nil {
+			s.suspendNodeForInput(node, trapReq, loopFb, true)
+			return errAwaitingUserInput
+		}
 		if err != nil {
 			return err
 		}
@@ -421,8 +616,14 @@ func (s *Scheduler) runNode(ctx context.Context, node *DAGNode) {
 	}
 
 	if lastErr != nil {
-		// 如果执行期间被 terminate，handleTerminate 已设 NodeSkipped，不覆盖
-		if s.isTerminated() {
+		// 节点主动发起 ask_user_input 挂起：已退回 pending 并刷新增量写入，不计失败、不级联跳过。
+		if errors.Is(lastErr, errAwaitingUserInput) {
+			return
+		}
+		// 如果执行期间被 terminate 或 Force=true 的 Steer 打断：
+		//   - terminate: handleTerminate 已设 NodeSkipped，不覆盖；
+		//   - abortForSteer: 保持 NodeRunning 交由 Run 收尾统一 markInterrupted 并退回 NodePending，绝不设 NodeFailed 或级联跳过。
+		if s.isStoppedOrAborted() {
 			return
 		}
 		// 上游配额耗尽：熔断整条工作流，节点退回 pending 等待恢复，不级联跳过、
@@ -489,12 +690,11 @@ func (s *Scheduler) runNode(ctx context.Context, node *DAGNode) {
 	if node.Review {
 		finalResult, err := s.reviewLoop(ctx, node, result)
 		if err != nil {
-			// 目标模式闭环哨兵：review 不通过但仍有闭环额度，节点已被回退为 pending，
-			// 由主调度循环重新执行 Feedback 目标节点。此处直接返回，不标记失败、不级联跳过。
-			if errors.Is(err, errGoalFeedback) {
+			// 目标模式闭环或节点主动等待用户输入哨兵：节点已退回 pending，不标记失败、不级联跳过。
+			if errors.Is(err, errGoalFeedback) || errors.Is(err, errAwaitingUserInput) {
 				return
 			}
-			if s.isTerminated() {
+			if s.isStoppedOrAborted() {
 				return
 			}
 			// 上游配额耗尽：熔断整条工作流（审查失败同样不算节点真正执行过）。
@@ -529,8 +729,8 @@ func (s *Scheduler) runNode(ctx context.Context, node *DAGNode) {
 		result = finalResult
 	}
 
-	// 成功完成（如果在此期间被 terminate，不覆盖已设置的 NodeSkipped）
-	if s.isTerminated() {
+	// 成功完成（如果在此期间被 terminate 或强制重规划中断，不覆盖状态）
+	if s.isStoppedOrAborted() {
 		return
 	}
 	span.SetAttributes(
@@ -558,15 +758,69 @@ func (s *Scheduler) runNode(ctx context.Context, node *DAGNode) {
 	// 写冲突检测由函数开头的 defer 统一执行（覆盖所有出口，不只是成功路径）。
 }
 
+// nodeExecCopy 在持锁下构造传给 Executor 的浅拷贝，隔离 task 拼接与私有 WrittenOps，
+// 避免与并发 persist()/cloneWorkflow 发生数据竞争。
+func (s *Scheduler) nodeExecCopy(node *DAGNode, effectiveTask string) *DAGNode {
+	s.mu.Lock()
+	cp := *node
+	cp.WriteScope = append([]string(nil), node.WriteScope...)
+	cp.Skills = append([]string(nil), node.Skills...)
+	cp.WrittenOps = cloneWrittenOps(node.WrittenOps)
+	cp.PriorWrites = cloneWrittenOps(node.PriorWrites)
+	s.mu.Unlock()
+	cp.Task = effectiveTask
+	return &cp
+}
+
+// withNodeWriteFlush 为节点执行绑定增量写操作落盘钩子：每当 writeRecorder 防抖刷新
+// 或执行收尾 drain 时，持锁将增量写入合并到 node.WrittenOps 并立即 persist()。
+func (s *Scheduler) withNodeWriteFlush(ctx context.Context, node *DAGNode) (context.Context, *atomic.Bool) {
+	var fired atomic.Bool
+	hook := func(delta map[string][]string) {
+		if len(delta) == 0 {
+			return
+		}
+		fired.Store(true)
+		s.mu.Lock()
+		node.WrittenOps = mergeWrittenOps(node.WrittenOps, delta)
+		s.mu.Unlock()
+		s.persist()
+	}
+	return withWriteFlushHook(ctx, hook), &fired
+}
+
+// withNodeOutputReader 向节点执行/审查上下文注入线程安全的只读工作流节点输出读取器，
+// 供 read_node_output 工具分页读取被截断的上游产出。
+func (s *Scheduler) withNodeOutputReader(ctx context.Context) context.Context {
+	return withNodeOutputReader(ctx, func(nodeID string, offset, limit int) (*NodeOutputPage, error) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return ReadNodeOutput(s.wf, nodeID, offset, limit)
+	})
+}
+
+// syncExecNodeWrites 在测试使用自定义 mock NodeExecutor（未经过 writeRecorder/flushHook）
+// 且直接改写了 execNode.WrittenOps 时，将其变更安全同步回真实节点。
+func (s *Scheduler) syncExecNodeWrites(node, execNode *DAGNode) {
+	if execNode == nil || len(execNode.WrittenOps) == 0 {
+		return
+	}
+	s.mu.Lock()
+	if len(execNode.WrittenOps) > len(node.WrittenOps) {
+		node.WrittenOps = cloneWrittenOps(execNode.WrittenOps)
+	}
+	s.mu.Unlock()
+}
+
 // detectAndReportWriteConflicts 检测并上报本节点与其他节点之间的写路径冲突。
 //
 // 调用方必须已释放 s.mu（本函数内部会加锁）。
 func (s *Scheduler) detectAndReportWriteConflicts(ctx context.Context, node *DAGNode) {
+	s.mu.Lock()
 	if len(node.WrittenOps) == 0 {
+		s.mu.Unlock()
 		return
 	}
-
-	s.mu.Lock()
 	conflicts := s.wf.detectWriteConflicts()
 	s.wf.WriteConflicts = conflicts
 	s.mu.Unlock()
@@ -617,11 +871,16 @@ const reviewInfraRetryBaseDelay = 2 * time.Second
 func (s *Scheduler) reviewWithInfraRetry(ctx context.Context, node *DAGNode, product string, iteration int) (*ReviewResult, error) {
 	var lastErr error
 	for attempt := 1; attempt <= reviewInfraMaxAttempts; attempt++ {
-		if s.isTerminated() {
+		if s.isStoppedOrAborted() {
 			return nil, errs.New("terminated during review")
 		}
 
-		res, err := s.executor.Review(ctx, node, product)
+		execNode := s.nodeExecCopy(node, node.Task)
+		revCtx, flushed := s.withNodeWriteFlush(s.withNodeOutputReader(ctx), node)
+		res, err := s.executor.Review(revCtx, execNode, product)
+		if !flushed.Load() {
+			s.syncExecNodeWrites(node, execNode)
+		}
 		if err == nil {
 			if attempt > 1 {
 				s.logger.Infow("review succeeded after infra retry",
@@ -636,7 +895,7 @@ func (s *Scheduler) reviewWithInfraRetry(ctx context.Context, node *DAGNode, pro
 			return nil, err
 		}
 		// 上层 ctx 已结束（终止或整体超时）：继续重试没有意义。
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || s.isStoppedOrAborted() {
 			return nil, err
 		}
 		// 已是最后一次尝试：不再等待，直接上抛。
@@ -691,15 +950,17 @@ func (s *Scheduler) reviewLoop(ctx context.Context, node *DAGNode, initialResult
 	defer span.End()
 
 	result := initialResult
+	var prevCleanFeedback string
+	consecutiveSimilar := 0
 
 	for iter := 0; iter < maxIter; iter++ {
-		if s.isTerminated() {
+		if s.isStoppedOrAborted() {
 			return result, errs.New("terminated during review")
 		}
 
 		// 设置 Review 状态
 		s.mu.Lock()
-		if s.terminated {
+		if s.terminated || s.abortForSteer {
 			s.mu.Unlock()
 			return result, errs.New("terminated during review")
 		}
@@ -724,7 +985,23 @@ func (s *Scheduler) reviewLoop(ctx context.Context, node *DAGNode, initialResult
 		// 卡在 reviewing 14+ 分钟），没有整体超时则节点永久停留在 reviewing、scheduler 卡死。
 		// 每次 review 迭代单独一个 timeout；超时则 reviewWithInfraRetry 返回 error，
 		// 交由下方现有 re-execute / 失败逻辑处理。
+		// GoalMode 汇聚终审节点（无下游依赖者）且存在需求级验收清单时，通过 ctx 注入
+		// AcceptanceCriteria 与合法可引用证据节点列表，不改动 NodeExecutor.Review 签名。
+		s.mu.Lock()
+		isGoalSink := s.isGoalSinkReviewNodeLocked(node)
+		var baseRC reviewCriteriaContext
+		if isGoalSink {
+			baseRC = reviewCriteriaContext{
+				Criteria:        cloneAcceptanceCriteria(s.wf.AcceptanceCriteria),
+				EligibleNodeIDs: eligibleEvidenceNodeIDs(s.wf, node, result),
+			}
+		}
+		s.mu.Unlock()
+
 		reviewCtx, reviewCancel := context.WithTimeout(ctx, s.reviewTimeout())
+		if isGoalSink {
+			reviewCtx = withReviewCriteria(reviewCtx, baseRC)
+		}
 		reviewResult, err := s.reviewWithInfraRetry(reviewCtx, node, result, iter+1)
 		reviewCancel()
 		if err != nil {
@@ -739,11 +1016,6 @@ func (s *Scheduler) reviewLoop(ctx context.Context, node *DAGNode, initialResult
 		// Outcome 与 Passed 正交：Passed 是「产物合不合格」，Outcome 是
 		// 「做没做成、为什么」。二者都要记，缺一就只能靠猜。
 		s.mu.Lock()
-		node.ReviewHistory = append(node.ReviewHistory, ReviewRecord{
-			Iteration: iter + 1,
-			Passed:    reviewResult.Passed,
-			Feedback:  reviewResult.Feedback,
-		})
 		if oc, valid := ParseNodeOutcome(reviewResult.Outcome); valid {
 			node.Outcome = oc
 			node.OutcomeReason = reviewResult.OutcomeReason
@@ -756,6 +1028,78 @@ func (s *Scheduler) reviewLoop(ctx context.Context, node *DAGNode, initialResult
 		blocked := node.Outcome.IsBlocked()
 		blockedReason := node.OutcomeReason
 		s.mu.Unlock()
+
+		// 确定性需求级验收门控（仅 GoalMode 汇聚终审节点且非 blocked 场景）：
+		//   1. 仅存在覆盖缺口或引用缺陷（无 unmet_criterion）时，最多发起 2 次轻量无工具补证修正（不重跑工作节点）；
+		//   2. 若存在 unmet_criterion 或 2 次补证后仍不合规，确定性强制覆写 Passed=false 并拼装明确反馈。
+		if isGoalSink && !blocked {
+			s.mu.Lock()
+			val := validateCriteriaVerdicts(s.wf, node, result, reviewResult.Criteria)
+			s.mu.Unlock()
+
+			if reviewResult.Passed && val.OnlyCitationOrCoverageGap() {
+				for attempt := 1; attempt <= maxCriteriaCorrectionRetries; attempt++ {
+					if s.isStoppedOrAborted() {
+						return result, errs.New("stopped during criteria correction")
+					}
+					s.logger.Warnw("review criteria coverage/evidence gap, requesting lightweight correction",
+						"node_id", node.ID, "attempt", attempt,
+						"missing", val.MissingCoverage, "invalid_evidence", val.InvalidEvidence)
+
+					corrRC := baseRC
+					corrRC.EligibleNodeIDs = val.EligibleNodeIDs
+					corrRC.CorrectionHint = val.CorrectionPrompt()
+					corrRC.PriorVerdicts = cloneCriteriaVerdicts(reviewResult.Criteria)
+
+					corrCtx, corrCancel := context.WithTimeout(ctx, s.reviewTimeout())
+					corrCtx = withReviewCriteria(corrCtx, corrRC)
+					corrRes, corrErr := s.reviewWithInfraRetry(corrCtx, node, result, iter+1)
+					corrCancel()
+					if corrErr != nil {
+						s.logger.Warnw("criteria correction attempt failed",
+							"node_id", node.ID, "attempt", attempt, "error", corrErr)
+						break
+					}
+					reviewResult = corrRes
+					s.mu.Lock()
+					val = validateCriteriaVerdicts(s.wf, node, result, reviewResult.Criteria)
+					s.mu.Unlock()
+					if val.Valid || !reviewResult.Passed || !val.OnlyCitationOrCoverageGap() {
+						break
+					}
+				}
+			}
+
+			s.mu.Lock()
+			if len(reviewResult.Criteria) > 0 {
+				s.wf.CriteriaVerdicts = cloneCriteriaVerdicts(reviewResult.Criteria)
+			}
+			s.mu.Unlock()
+
+			if reviewResult.Passed && !val.Valid {
+				s.logger.Warnw("deterministic criteria gate forced review fail",
+					"node_id", node.ID,
+					"unmet", val.UnmetCriteria,
+					"missing", val.MissingCoverage,
+					"invalid_evidence", val.InvalidEvidence)
+				reviewResult.Passed = false
+				gateFeedback := val.FailureFeedback()
+				if strings.TrimSpace(reviewResult.Feedback) != "" {
+					reviewResult.Feedback = gateFeedback + "\n" + strings.TrimSpace(reviewResult.Feedback)
+				} else {
+					reviewResult.Feedback = gateFeedback
+				}
+			}
+		}
+
+		s.mu.Lock()
+		node.ReviewHistory = append(node.ReviewHistory, ReviewRecord{
+			Iteration: iter + 1,
+			Passed:    reviewResult.Passed,
+			Feedback:  reviewResult.Feedback,
+		})
+		s.mu.Unlock()
+		s.persist()
 
 		// 硬失败（缺工具 / 缺上游数据）：**既不迭代也不重试**，直接收尾。
 		//
@@ -816,8 +1160,50 @@ func (s *Scheduler) reviewLoop(ctx context.Context, node *DAGNode, initialResult
 				"emptied_after_sanitize", fbClean.Emptied)
 		}
 
+		// 原地打转护栏：检查相邻两轮未通过的清洗后意见是否实质雷同。
+		//   - 第 1 次连续雷同：向下轮 ExecuteWithFeedback 注入英文破局提示；
+		//   - 第 2 次连续雷同（即连续 3 轮卡在同一阻塞问题）：判定原地打转提前止损。
+		if isSimilarReviewFeedback(prevCleanFeedback, fbClean.Cleaned) {
+			consecutiveSimilar++
+		} else {
+			consecutiveSimilar = 0
+		}
+		prevCleanFeedback = fbClean.Cleaned
+
+		if consecutiveSimilar >= 2 {
+			s.mu.Lock()
+			if s.terminated || s.abortForSteer {
+				s.mu.Unlock()
+				return result, errs.New("terminated during review")
+			}
+			node.IterationCount = iter + 1
+			node.ReviewFeedback = fbClean.Cleaned
+			s.mu.Unlock()
+			s.persist()
+
+			s.logger.Warnw("review loop stalled with repeated feedback, stopping early",
+				"node_id", node.ID, "iteration", iter+1, "consecutive_similar", consecutiveSimilar)
+
+			if s.wf.GoalMode && len(node.Feedback) > 0 && s.goalCanIterate() {
+				feedback := fbClean.Cleaned
+				if feedback == "" {
+					feedback = "(review stalled with repeated feedback)"
+				}
+				if s.isStoppedOrAborted() {
+					return result, errs.New("stopped during goal feedback")
+				}
+				if err := s.goalFeedbackReset(ctx, node, feedback); err != nil {
+					return result, err
+				}
+				return result, errGoalFeedback
+			}
+			return result, errs.Wrapf(errReviewLoopStalled,
+				"node %q stalled after %d review iterations with repeated feedback: %s",
+				node.ID, iter+1, strutil.Truncate(fbClean.Cleaned, 200))
+		}
+
 		s.mu.Lock()
-		if s.terminated {
+		if s.terminated || s.abortForSteer {
 			s.mu.Unlock()
 			return result, errs.New("terminated during review")
 		}
@@ -827,9 +1213,43 @@ func (s *Scheduler) reviewLoop(ctx context.Context, node *DAGNode, initialResult
 		s.mu.Unlock()
 		s.persist()
 
+		execFeedback := fbClean.Cleaned
+		if consecutiveSimilar == 1 {
+			if execFeedback != "" {
+				execFeedback = reviewStallNudge + "\n\n" + execFeedback
+			} else {
+				execFeedback = reviewStallNudge
+			}
+		}
+
+		s.mu.Lock()
+		goalMaxIter := s.effectiveGoalMaxIterationsLocked()
+		finalNotice := buildFinalAttemptNotice(s.wf, node, maxIter, goalMaxIter)
+		nodeAnswers := s.snapshotNodeUserAnswersLocked(node.ID)
+		taskForExec := node.Task
+		s.mu.Unlock()
+		answersNotice := buildUserAnswersNotice(node.ID, nodeAnswers, taskForExec)
+		combinedRevNotice := joinPromptNotices(answersNotice, finalNotice)
+		if combinedRevNotice != "" {
+			taskForExec = assembleNodeTask("", combinedRevNotice, taskForExec)
+		}
+
 		// 带反馈重新执行（buildIterationTask 内部会再清洗一次；
 		// 清洗幂等，重复无害，且保证任何调用路径都不会漏洗）
-		newResult, execErr := s.executor.ExecuteWithFeedback(ctx, node, result, fbClean.Cleaned)
+		execNode := s.nodeExecCopy(node, taskForExec)
+		baseFBCtx, flushed := s.withNodeWriteFlush(s.withNodeOutputReader(ctx), node)
+		fbCtx, suspendNode := context.WithCancel(baseFBCtx)
+		trap := newNodeInputTrap(suspendNode)
+		fbCtx = withNodeUserAnswers(withNodeInputTrap(fbCtx, trap), nodeAnswers)
+		newResult, execErr := s.executor.ExecuteWithFeedback(fbCtx, execNode, result, execFeedback)
+		suspendNode()
+		if !flushed.Load() {
+			s.syncExecNodeWrites(node, execNode)
+		}
+		if trapReq := trap.Request(); trapReq != nil {
+			s.suspendNodeForInput(node, trapReq, execFeedback, false)
+			return result, errAwaitingUserInput
+		}
 		if execErr != nil {
 			return result, errs.Wrapf(execErr, "re-execution failed at iteration %d", iter+1)
 		}
@@ -848,8 +1268,8 @@ func (s *Scheduler) reviewLoop(ctx context.Context, node *DAGNode, initialResult
 		if feedback == "" {
 			feedback = "(review failed, no detailed feedback)"
 		}
-		if s.isTerminated() {
-			return result, errs.New("terminated during goal feedback")
+		if s.isStoppedOrAborted() {
+			return result, errs.New("stopped during goal feedback")
 		}
 		if err := s.goalFeedbackReset(ctx, node, feedback); err != nil {
 			return result, err
@@ -866,17 +1286,27 @@ func (s *Scheduler) reviewLoop(ctx context.Context, node *DAGNode, initialResult
 		node.ID, maxIter, strutil.Truncate(feedback, 200))
 }
 
-// goalCanIterate 返回目标模式是否还有闭环额度。优先使用工作流级 GoalMaxIterations，
-// 否则回退到引擎默认配置，最后兜底为 5。
-func (s *Scheduler) goalCanIterate() bool {
-	max := s.wf.GoalMaxIterations
+// effectiveGoalMaxIterationsLocked 返回目标模式生效的最大闭环轮数（调用方持有 s.mu）。
+func (s *Scheduler) effectiveGoalMaxIterationsLocked() int {
+	max := 0
+	if s.wf != nil {
+		max = s.wf.GoalMaxIterations
+	}
 	if max <= 0 {
 		max = s.ec.GoalMaxIterations
 	}
 	if max <= 0 {
 		max = 5
 	}
-	return s.wf.GoalIteration < max
+	return max
+}
+
+// goalCanIterate 返回目标模式是否还有闭环额度。优先使用工作流级 GoalMaxIterations，
+// 否则回退到引擎默认配置，最后兜底为 5。
+func (s *Scheduler) goalCanIterate() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.wf.GoalIteration < s.effectiveGoalMaxIterationsLocked()
 }
 
 // goalFeedbackReset 执行目标模式闭环的「回退」：
@@ -892,6 +1322,9 @@ func (s *Scheduler) goalCanIterate() bool {
 func (s *Scheduler) goalFeedbackReset(ctx context.Context, node *DAGNode, feedback string) error {
 	s.mu.Lock()
 	s.wf.GoalIteration++
+	s.wf.CriteriaVerdicts = nil
+	goalRound := s.wf.GoalIteration
+	loopBack := append([]string(nil), node.Feedback...)
 
 	// 重置 review 节点自身
 	node.Status = NodePending
@@ -930,12 +1363,12 @@ func (s *Scheduler) goalFeedbackReset(ctx context.Context, node *DAGNode, feedba
 	s.emitNodeEvent(ctx, outbound.EventWorkflowNodeReviewing, map[string]any{
 		"node_id":      node.ID,
 		"goal_mode":    true,
-		"goal_round":   s.wf.GoalIteration,
-		"loop_back_to": node.Feedback,
+		"goal_round":   goalRound,
+		"loop_back_to": loopBack,
 		"feedback":     strutil.Truncate(feedback, 300),
 	})
 	s.logger.Infow("goal-mode feedback loop",
-		"node_id", node.ID, "goal_round", s.wf.GoalIteration, "loop_back_to", node.Feedback)
+		"node_id", node.ID, "goal_round", goalRound, "loop_back_to", loopBack)
 	return nil
 }
 
@@ -955,6 +1388,20 @@ func (s *Scheduler) Terminate() {
 	s.markTerminatedLocked()
 }
 
+// terminateAndSnapshot stops the scheduler, marks the workflow terminated under
+// s.mu, and returns a deep-cloned snapshot safe for callers to persist or read
+// without racing against Scheduler.Run.
+func (s *Scheduler) terminateAndSnapshot() *Workflow {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.terminated {
+		s.terminated = true
+		close(s.terminate)
+	}
+	s.markTerminatedLocked()
+	return cloneWorkflow(s.wf)
+}
+
 // markTerminatedLocked records the terminal status and skips unfinished nodes.
 // Caller holds s.mu.
 func (s *Scheduler) markTerminatedLocked() {
@@ -967,6 +1414,8 @@ func (s *Scheduler) markTerminatedLocked() {
 	if s.wf.Status == WorkflowTerminated && s.wf.Error == "" {
 		s.wf.Error = "workflow terminated"
 	}
+	s.wf.PendingInput = nil
+	s.wf.PendingInputQueue = nil
 	if s.wf.FinishedAt == nil {
 		now := time.Now()
 		s.wf.FinishedAt = &now
@@ -996,12 +1445,14 @@ func (s *Scheduler) RequestRetry(nodeID string) error {
 		return errs.Newf("node %q is in status %s, only failed/skipped nodes can be retried", nodeID, node.Status)
 	}
 
-	// 重置节点状态
+	// 重置节点状态（显式单节点 ActionRetry 同时归零跨 Resume 累计尝试额度与旧验收裁决）
+	s.wf.CriteriaVerdicts = nil
 	node.Status = NodePending
 	node.Error = ""
 	node.Result = ""
 	node.RetryCount = 0
 	node.IterationCount = 0
+	node.TotalAttempts = 0
 	node.ReviewFeedback = ""
 	node.ReviewHistory = nil
 	node.CompletedAt = nil
@@ -1013,6 +1464,31 @@ func (s *Scheduler) RequestRetry(nodeID string) error {
 
 	s.logger.Infow("node retry requested", "node_id", nodeID)
 	return nil
+}
+
+// maxTotalNodeAttempts 返回单个节点跨恢复的累计尝试硬上限（<= 0 时使用默认值 12）。
+func (s *Scheduler) maxTotalNodeAttempts() int {
+	if s.ec.MaxTotalNodeAttempts > 0 {
+		return s.ec.MaxTotalNodeAttempts
+	}
+	return defaultMaxTotalNodeAttempts
+}
+
+// isSimilarReviewFeedback 判断两轮清洗后的审查未通过意见是否实质雷同。
+// 精确相等直接判雷同；对于长度 >= reviewStallMinRunes 的意见使用中文友好的 bigramOverlap。
+func isSimilarReviewFeedback(prev, cur string) bool {
+	prev = strings.TrimSpace(prev)
+	cur = strings.TrimSpace(cur)
+	if prev == "" || cur == "" {
+		return false
+	}
+	if prev == cur {
+		return true
+	}
+	if utf8.RuneCountInString(prev) < reviewStallMinRunes || utf8.RuneCountInString(cur) < reviewStallMinRunes {
+		return false
+	}
+	return bigramOverlap(prev, cur) >= gradeLoopSimilarity
 }
 
 // unskipDependents 将因指定节点失败而被跳过的下游节点恢复为 pending。
@@ -1063,9 +1539,25 @@ func (s *Scheduler) isTerminated() bool {
 	return s.terminated
 }
 
+func (s *Scheduler) isStoppedOrAborted() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.terminated || s.abortForSteer
+}
+
 func (s *Scheduler) handleTerminate() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if !s.terminated {
+		s.terminated = true
+		if s.terminate != nil {
+			close(s.terminate)
+		}
+	}
+	if s.wf != nil {
+		s.wf.PendingInput = nil
+		s.wf.PendingInputQueue = nil
+	}
 	for _, n := range s.wf.Nodes {
 		if !n.Status.IsTerminal() {
 			n.Status = NodeSkipped
@@ -1100,14 +1592,27 @@ func (s *Scheduler) persist() {
 	snapshot := cloneWorkflow(s.wf)
 	s.mu.Unlock()
 	if err := s.repo.Save(snapshot); err != nil {
+		if errors.Is(err, ErrTerminalOverwrite) {
+			s.logger.Debugw("skipped stale scheduler persist after terminal state", "error", err)
+			return
+		}
 		s.logger.Errorw("failed to persist workflow state", "error", err)
 		s.metrics.PersistErrors.Add(1)
 	}
 }
 
-// emitNodeEvent 发布节点级事件（透传 ctx 保持 trace 链路）。
+// emitNodeEvent 发布节点级事件（透传 ctx 保持 trace 链路）并同步落盘到 EventStore。
 func (s *Scheduler) emitNodeEvent(ctx context.Context, eventType outbound.EventType, data map[string]any) {
 	s.emitter.Emit(ctx, eventType, s.wf.ID, data)
+	if s.eventStore != nil {
+		if _, err := s.eventStore.Append(s.wf.ID, eventType, data); err != nil {
+			s.logger.Warnw("failed to persist workflow node event",
+				"workflow_id", s.wf.ID, "event_type", eventType, "error", err)
+			if s.metrics != nil {
+				s.metrics.PersistErrors.Add(1)
+			}
+		}
+	}
 }
 
 // emitCascadeSkipEvent 发布级联跳过事件。直接使用 CascadeSkip 返回的 skippedIDs，
@@ -1137,18 +1642,65 @@ func configReviewTimeoutMS() int {
 	return 1800000
 }
 
+// Pause 请求优雅暂停调度：停止派发新节点，不取消在途节点 ctx，等待其自然落盘。
+func (s *Scheduler) Pause() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.terminated || s.paused {
+		return
+	}
+	s.paused = true
+	if s.pauseCh != nil {
+		close(s.pauseCh)
+	}
+}
+
+// AbortForSteer 在 Force=true 的 Steer 前置位：随后由调用方取消 bgCtx 立即打断在途节点，
+// 但收尾时归类为 WorkflowPaused（复用 PR 3 markInterrupted 打标）而非 WorkflowTerminated。
+func (s *Scheduler) AbortForSteer() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.terminated {
+		return
+	}
+	s.abortForSteer = true
+	if !s.paused {
+		s.paused = true
+		if s.pauseCh != nil {
+			close(s.pauseCh)
+		}
+	}
+}
+
+func (s *Scheduler) isPaused() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.paused
+}
+
+func (s *Scheduler) isAbortForSteer() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.abortForSteer
+}
+
 func (s *Scheduler) computeFinalStatus() WorkflowStatus {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	// 直接读取 s.terminated 字段，不能调用 s.isTerminated()（会再次 Lock 导致死锁）
 	if s.terminated {
+		s.wf.Caveats = computeWorkflowCaveats(s.wf)
 		return WorkflowTerminated
 	}
 
 	hasFailed := false
 	allCompleted := true
+	allTerminal := true
 	for _, n := range s.wf.Nodes {
+		if !n.Status.IsTerminal() {
+			allTerminal = false
+		}
 		if n.Status == NodeFailed {
 			// 软失败（outcome=ok，已放行下游）不算工作流失败：它本质是「做完了但质量/
 			// 状态被上层判定为放行」，不应把整条工作流拖入 failed 终态。硬失败（缺工具/
@@ -1162,6 +1714,18 @@ func (s *Scheduler) computeFinalStatus() WorkflowStatus {
 		}
 	}
 
+	// 节点主动发起 ask_user_input 挂起，且仍有未完成（pending）节点时，返回 WorkflowAwaitingInput。
+	if s.awaitingInput && !allTerminal {
+		return WorkflowAwaitingInput
+	}
+
+	// 若暂停期间所有节点恰好都已自然到达终态，按真实终态收尾；
+	// 只要仍有未完成（pending）节点且处于暂停态，就返回 WorkflowPaused。
+	if s.paused && !allTerminal {
+		return WorkflowPaused
+	}
+
+	s.wf.Caveats = computeWorkflowCaveats(s.wf)
 	if hasFailed {
 		return WorkflowFailed
 	}
@@ -1169,6 +1733,101 @@ func (s *Scheduler) computeFinalStatus() WorkflowStatus {
 		return WorkflowCompleted
 	}
 	return WorkflowFailed
+}
+
+// isGoalSinkReviewNodeLocked 判断当前节点是否为 GoalMode 下携带需求级验收清单的最终汇聚终审节点
+// （无任何下游依赖节点，且图中其余所有节点均已到达终态，避免多汇点 DAG 中早完成的分支抢先做全局验收）。调用方须持 s.mu。
+func (s *Scheduler) isGoalSinkReviewNodeLocked(node *DAGNode) bool {
+	if s.wf == nil || node == nil || !s.wf.GoalMode || len(s.wf.AcceptanceCriteria) == 0 {
+		return false
+	}
+	if s.wf.compiled && len(s.wf.reverseAdj[node.ID]) > 0 {
+		return false
+	}
+	for _, other := range s.wf.Nodes {
+		if other == nil || other.ID == node.ID {
+			continue
+		}
+		if !s.wf.compiled {
+			for _, dep := range other.Dependencies {
+				if dep == node.ID {
+					return false
+				}
+			}
+		}
+		if !other.Status.IsTerminal() {
+			return false
+		}
+	}
+	return true
+}
+
+// isAwaitingInput 判断调度器是否已因节点触发 ask_user_input 进入挂起等待状态。
+func (s *Scheduler) isAwaitingInput() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.awaitingInput
+}
+
+// snapshotNodeUserAnswersLocked 返回指定节点已归档的用户回答快照（调用方须持 s.mu）。
+func (s *Scheduler) snapshotNodeUserAnswersLocked(nodeID string) []WorkflowUserAnswer {
+	if s.wf == nil || len(s.wf.UserAnswers) == 0 {
+		return nil
+	}
+	var out []WorkflowUserAnswer
+	for _, a := range s.wf.UserAnswers {
+		if a.NodeID == nodeID {
+			cp := a
+			if len(a.Selected) > 0 {
+				cp.Selected = append([]string(nil), a.Selected...)
+			}
+			out = append(out, cp)
+		}
+	}
+	return out
+}
+
+// suspendNodeForInput 在节点触发 ask_user_input 陷阱后，将增量写入去重刷入 PriorWrites、
+// 把节点无损退回 NodePending（仅在 Phase 1 刚递增 TotalAttempts 时回退计数），并通知调度器暂停派发新节点。
+func (s *Scheduler) suspendNodeForInput(node *DAGNode, req *WorkflowInputRequest, savedLoopFb string, decrementAttempt bool) {
+	if node == nil || req == nil {
+		return
+	}
+	s.mu.Lock()
+	if !s.terminated && !s.abortForSteer {
+		if decrementAttempt && node.TotalAttempts > 0 {
+			node.TotalAttempts--
+		}
+		if len(node.WrittenOps) > 0 {
+			node.PriorWrites = mergeUniqueWrittenOps(node.PriorWrites, node.WrittenOps)
+		}
+		if savedLoopFb != "" && node.LoopFeedback == "" {
+			node.LoopFeedback = savedLoopFb
+		}
+		node.Status = NodePending
+		node.Error = ""
+		node.StartedAt = nil
+		node.CompletedAt = nil
+
+		cp := cloneInputRequest(req)
+		cp.NodeID = node.ID
+		cp.NodeName = node.Name
+		if cp.QuestionID == "" {
+			cp.QuestionID = generateInputQuestionID(s.wf.ID, node.ID)
+		}
+		if cp.RequestedAt.IsZero() {
+			cp.RequestedAt = time.Now()
+		}
+		if !s.awaitingInput {
+			s.awaitingInput = true
+			s.wf.PendingInput = cp
+			close(s.awaitCh)
+		} else {
+			s.wf.PendingInputQueue = append(s.wf.PendingInputQueue, cp)
+		}
+	}
+	s.mu.Unlock()
+	s.persist()
 }
 
 // SubmitRetry 向调度器提交手动重试请求（线程安全）。

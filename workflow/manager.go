@@ -14,6 +14,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/kasuganosora/thinkbot/agent/outbound"
+	"github.com/kasuganosora/thinkbot/internal/interaction"
 	"github.com/kasuganosora/thinkbot/secret"
 	"github.com/kasuganosora/thinkbot/util/errs"
 	"github.com/kasuganosora/thinkbot/util/strutil"
@@ -38,18 +39,22 @@ type runningInstance struct {
 	// stop is set by Terminate before the scheduler exists (analysis phase)
 	// so runScheduler does not start work that should already be finished.
 	stop bool
+	// forceFailed is set by forceFailStale when the stuck-watchdog already persisted
+	// WorkflowFailed and emitted workflow.failed so runScheduler does not double-emit.
+	forceFailed bool
 }
 
 // Manager 管理所有工作流实例。
 type Manager struct {
-	repo     *Repository
-	analyzer *Analyzer
-	executor NodeExecutor // node runner; tests may substitute a fake
-	ec       EngineConfig
-	tracer   trace.Tracer
-	tp       trace.TracerProvider
-	logger   *zap.SugaredLogger
-	emitter  *outbound.EventEmitter // 可为 nil（NoOp 模式）
+	repo       *Repository
+	analyzer   *Analyzer
+	executor   NodeExecutor // node runner; tests may substitute a fake
+	ec         EngineConfig
+	tracer     trace.Tracer
+	tp         trace.TracerProvider
+	logger     *zap.SugaredLogger
+	emitter    *outbound.EventEmitter // 可为 nil（NoOp 模式）
+	eventStore EventStore             // 工作流持久化事件存储（始终非 nil；db==nil 时退化为内存实现）
 
 	mu      sync.RWMutex
 	running map[string]*runningInstance
@@ -76,6 +81,18 @@ type Manager struct {
 	// quotaWatchOnce 确保配额续跑看门狗只启动一次。
 	quotaWatchOnce sync.Once
 
+	// lastEventPrune 记录上次按保留期清理 workflow_events 的 UnixNano，限流每小时最多执行一次。
+	lastEventPrune atomic.Int64
+
+	// closed 在 Close() 调用后置位，防止全局回调残留执行。
+	closed atomic.Bool
+	// botID 记录该 Manager 归属的 BotID（多 Bot 场景过滤 interaction.OnResolved 回调）。
+	botID string
+	// botFilter 可选自定义谓词（如 WorkflowService 兜底引擎仅接管无活跃专属引擎的 BotID）。
+	botFilter func(botID string) bool
+	// unsubInteraction 取消订阅 interaction.Default().OnResolved，防止 Bot 停止/测试泄漏。
+	unsubInteraction func()
+
 	// 原子计数器 — 可观测性指标
 	metrics ManagerMetrics
 }
@@ -90,9 +107,12 @@ const (
 	runningStaleMaxAge = 3 * time.Hour
 	// interruptedStaleMaxAge 中断恢复态无进展上限。
 	interruptedStaleMaxAge = 30 * time.Minute
+	// awaitingInputStaleMaxAge 挂起等待用户输入的最大保留期（对齐 defaultWorkflowInputTimeoutSecs = 24h）。
+	awaitingInputStaleMaxAge = 24 * time.Hour
 )
 
 // staleThreshold 返回某状态允许的最大无进展时长；非监控状态返回 0。
+// WorkflowPaused 属于合法的无限期人工暂停态，不按无进展判死；WorkflowAwaitingInput 遵循 24 小时过期上限。
 func staleThreshold(status WorkflowStatus) time.Duration {
 	switch status {
 	case WorkflowAnalyzing:
@@ -101,6 +121,8 @@ func staleThreshold(status WorkflowStatus) time.Duration {
 		return runningStaleMaxAge
 	case WorkflowInterrupted:
 		return interruptedStaleMaxAge
+	case WorkflowAwaitingInput:
+		return awaitingInputStaleMaxAge
 	}
 	return 0
 }
@@ -147,7 +169,7 @@ func NewManager(repo *Repository, analyzer *Analyzer, executor *Executor, tp tra
 	if executor != nil {
 		nodeExec = executor
 	}
-	return &Manager{
+	mgr := &Manager{
 		repo:              repo,
 		analyzer:          analyzer,
 		executor:          nodeExec,
@@ -156,10 +178,13 @@ func NewManager(repo *Repository, analyzer *Analyzer, executor *Executor, tp tra
 		tp:                tp,
 		logger:            logger.With("stage", "workflow_manager"),
 		emitter:           outbound.NewEventEmitter(bus, ""),
+		eventStore:        NewEventStore(repo.DB(), logger),
 		running:           make(map[string]*runningInstance),
 		consumed:          make(map[string]bool),
 		needsContinuation: make(map[string]bool),
 	}
+	mgr.unsubInteraction = interaction.Default().OnResolved(mgr.onInteractionResolved)
+	return mgr
 }
 
 // Metrics 返回当前指标快照的只读副本。
@@ -238,6 +263,7 @@ func (m *Manager) Submit(ctx context.Context, req SubmitRequest) (*SubmitResult,
 	wf.BotID = req.BotID
 	wf.SessionID = req.SessionID
 	wf.Origin = req.Origin
+	wf.ConfigFingerprint = m.configFingerprint(wf.GoalMode)
 
 	// 持久化初始状态
 	if err := m.repo.Save(wf); err != nil {
@@ -287,9 +313,16 @@ func (m *Manager) Submit(ctx context.Context, req SubmitRequest) (*SubmitResult,
 	}, nil
 }
 
-// emitWorkflowEvent 发布工作流级事件（workflow_id 作为 TraceID，供 SSE 订阅端筛选）。
+// emitWorkflowEvent 发布工作流级事件（workflow_id 作为 TraceID，供 SSE 订阅端筛选）并同步落盘到 EventStore。
 func (m *Manager) emitWorkflowEvent(ctx context.Context, wfID string, eventType outbound.EventType, data map[string]any) {
 	m.emitter.Emit(ctx, eventType, wfID, data)
+	if m.eventStore != nil {
+		if _, err := m.eventStore.Append(wfID, eventType, data); err != nil {
+			m.logger.Warnw("failed to persist workflow event",
+				"workflow_id", wfID, "event_type", eventType, "error", err)
+			m.metrics.PersistErrors.Add(1)
+		}
+	}
 }
 
 // SetOnWorkflowCompleted 设置工作流终态回调（api 层注入）。
@@ -301,11 +334,26 @@ func (m *Manager) SetOnWorkflowCompleted(fn func(wf *Workflow)) {
 	m.mu.Unlock()
 }
 
+func (m *Manager) completionCallback() func(wf *Workflow) {
+	m.mu.RLock()
+	fn := m.onWorkflowCompleted
+	m.mu.RUnlock()
+	return fn
+}
+
 // markDelivered 标记某工作流终态已由阻塞等待方（waitForTerminal）交付给 agent。
 // 正常路径下调用，使事件路径的 tryDeliverToAgent 跳过，避免重复唤醒。
 func (m *Manager) markDelivered(wfID string) {
 	m.consumeMu.Lock()
 	m.consumed[wfID] = true
+	m.consumeMu.Unlock()
+}
+
+// resetDelivered 在工作流被 Resume / restartFromNode / Steer 重启时清除已交付去重标记，
+// 确保新一轮运行进入终态后仍能正常触发 onWorkflowCompleted 续跑回调。
+func (m *Manager) resetDelivered(wfID string) {
+	m.consumeMu.Lock()
+	delete(m.consumed, wfID)
 	m.consumeMu.Unlock()
 }
 
@@ -318,9 +366,8 @@ func (m *Manager) tryDeliverToAgent(wf *Workflow) {
 		return
 	}
 	m.consumed[wf.ID] = true
-	fn := m.onWorkflowCompleted
 	m.consumeMu.Unlock()
-	if fn != nil {
+	if fn := m.completionCallback(); fn != nil {
 		fn(wf)
 	}
 }
@@ -337,14 +384,14 @@ func (m *Manager) SetNeedsContinuation(wfID string, v bool) {
 	}
 	m.consumeMu.Unlock()
 
-	// 持久化续跑标记。置位时同时记录注入时刻（启动续跑恢复据此判断是否是新语义下的标记）。
+	// 持久化续跑标记（使用 ExpectedRevision CAS 避免旧终态快照撞上并发重开的工作流）。
 	if wf, err := m.repo.Get(wfID); err == nil && (wf.NeedsContinuation != v || v) {
 		wf.NeedsContinuation = v
 		if v {
 			now := time.Now()
 			wf.ContinuationInjectedAt = &now
 		}
-		if err := m.repo.Save(wf); err != nil {
+		if err := m.repo.SaveWithOptions(wf, SaveOptions{ExpectedRevision: wf.Revision}); err != nil {
 			m.logger.Warnw("failed to persist needs_continuation flag",
 				"workflow_id", wfID, "value", v, "error", err)
 		}
@@ -364,7 +411,7 @@ func (m *Manager) ConfirmContinuation(wfID string) {
 		return
 	}
 	wf.NeedsContinuation = false
-	if err := m.repo.Save(wf); err != nil {
+	if err := m.repo.SaveWithOptions(wf, SaveOptions{ExpectedRevision: wf.Revision}); err != nil {
 		m.logger.Warnw("failed to clear needs_continuation after continuation turn",
 			"workflow_id", wfID, "error", err)
 		return
@@ -385,7 +432,7 @@ func (m *Manager) TriggerContinuation(wfID string) error {
 	if !wf.Status.IsTerminal() {
 		return errs.Newf("workflow %s is not terminal (status=%s), cannot continue", wfID, wf.Status)
 	}
-	fn := m.onWorkflowCompleted
+	fn := m.completionCallback()
 	if fn == nil {
 		return errs.Newf("workflow engine has no continuation callback (bot not started?)")
 	}
@@ -431,12 +478,17 @@ func (m *Manager) analyzeAndRun(ctx context.Context, wf *Workflow, maxParallel i
 	// 避免长期停留在静态「分析中…」被误判为卡死。
 	onProgress := func(attempt int, phase string) {
 		m.mu.Lock()
+		if inst, ok := m.running[wf.ID]; ok && inst.stop {
+			m.mu.Unlock()
+			return
+		}
 		wf.AnalyzeMessage = phase
+		snap := cloneWorkflow(wf)
 		m.mu.Unlock()
-		_ = m.repo.Save(wf)
+		_ = m.repo.Save(snap)
 	}
 
-	nodes, err := m.analyzer.Analyze(analyzeCtx, wf.Requirement, wf.GoalMode, onProgress)
+	planRes, err := m.analyzer.AnalyzePlan(analyzeCtx, wf.Requirement, wf.GoalMode, onProgress)
 
 	// 无论分析成功与否，都必须清掉分析阶段的进度文案：它只在分析阶段有意义。
 	// 残留会让前端把已结束的工作流一直渲染成「正在调用模型分析需求（第 N/5 次尝试）」，
@@ -472,11 +524,16 @@ func (m *Manager) analyzeAndRun(ctx context.Context, wf *Workflow, maxParallel i
 		return
 	}
 
+	nodes := planRes.Nodes
 	// 更新工作流节点 + 初始化状态 + 编译验证 + 重建索引
 	for _, n := range nodes {
 		n.Status = NodePending
 	}
 	wf.Nodes = nodes
+	wf.PlanPartial = planRes.Partial
+	if wf.GoalMode && len(planRes.AcceptanceCriteria) > 0 {
+		wf.AcceptanceCriteria = cloneAcceptanceCriteria(planRes.AcceptanceCriteria)
+	}
 	wf.RebuildIndex()
 
 	// 编译工作流图：校验 DAG + 计算拓扑排序 + 构建邻接索引
@@ -498,10 +555,14 @@ func (m *Manager) analyzeAndRun(ctx context.Context, wf *Workflow, maxParallel i
 	}
 
 	// 发布分析完成事件
-	m.emitWorkflowEvent(ctx, wf.ID, outbound.EventWorkflowAnalyzed, map[string]any{
+	analyzedPayload := map[string]any{
 		"node_count": len(nodes),
 		"nodes":      nodeSummaries(nodes),
-	})
+	}
+	if wf.PlanPartial {
+		analyzedPayload["plan_partial"] = true
+	}
+	m.emitWorkflowEvent(ctx, wf.ID, outbound.EventWorkflowAnalyzed, analyzedPayload)
 
 	// Phase 2: 调度执行
 	m.runScheduler(ctx, wf, maxParallel)
@@ -515,10 +576,13 @@ func (m *Manager) runScheduler(ctx context.Context, wf *Workflow, maxParallel in
 
 	cfg := SchedulerConfig{MaxParallel: maxParallel}
 	scheduler := NewScheduler(wf, m.executor, m.repo, cfg, m.ec, m.tp, m.logger, m.emitter, &m.metrics, m.analyzer)
+	scheduler.SetEventStore(m.eventStore)
 
 	m.mu.Lock()
+	var myInst *runningInstance
 	stop := false
 	if inst, ok := m.running[wf.ID]; ok {
+		myInst = inst
 		inst.scheduler = scheduler
 		stop = inst.stop
 	}
@@ -530,18 +594,35 @@ func (m *Manager) runScheduler(ctx context.Context, wf *Workflow, maxParallel in
 	finalStatus := scheduler.Run(ctx)
 	m.logger.Infow("workflow finished", "workflow_id", wf.ID, "status", finalStatus)
 
-	// 发布终态事件
+	m.mu.RLock()
+	forceFailed := myInst != nil && myInst.forceFailed
+	m.mu.RUnlock()
+
+	if forceFailed {
+		m.cleanupRunningInstance(wf.ID, myInst)
+		return
+	}
+
+	// 发布状态事件
 	switch finalStatus {
 	case WorkflowCompleted:
-		m.emitWorkflowEvent(ctx, wf.ID, outbound.EventWorkflowCompleted, map[string]any{
+		completedPayload := map[string]any{
 			"node_count": len(wf.Nodes),
-		})
+		}
+		if len(wf.Caveats) > 0 {
+			completedPayload["caveats"] = append([]string(nil), wf.Caveats...)
+		}
+		m.emitWorkflowEvent(ctx, wf.ID, outbound.EventWorkflowCompleted, completedPayload)
 	case WorkflowFailed:
 		m.emitWorkflowEvent(ctx, wf.ID, outbound.EventWorkflowFailed, map[string]any{
 			"error": wf.Error,
 		})
 	case WorkflowTerminated:
 		m.emitWorkflowEvent(ctx, wf.ID, outbound.EventWorkflowTerminated, nil)
+	case WorkflowPaused:
+		m.emitWorkflowEvent(ctx, wf.ID, outbound.EventWorkflowPaused, map[string]any{
+			"node_count": len(wf.Nodes),
+		})
 	}
 
 	switch finalStatus {
@@ -557,11 +638,20 @@ func (m *Manager) runScheduler(ctx context.Context, wf *Workflow, maxParallel in
 		}
 	}
 
-	// 唤醒 agent 续跑：仅当阻塞等待方已退出（超时/取消/历史或外部触发的工作流）
-	// 才会真正触发——正常阻塞返回路径已在 waitForTerminal 内 markDelivered，此处跳过。
-	m.tryDeliverToAgent(wf)
+	// 唤醒 agent 续跑：仅当工作流真正进入终态时才触发；
+	// 非终态退出（paused / interrupted / awaiting_input）绝不误触发续跑，
+	// 也绝不提前置位 m.consumed[wf.ID]，确保后续恢复跑完时仍能正常交付。
+	if finalStatus.IsTerminal() {
+		m.tryDeliverToAgent(wf)
+	}
 
-	m.cleanupRunning(wf.ID)
+	m.cleanupRunningInstance(wf.ID, myInst)
+
+	// 必须在释放 m.running[wf.ID] 之后再向 interaction 注册问题与发布事件，
+	// 避免用户瞬时作答触发 OnResolved -> Resume 时撞上 "already running" 409。
+	if finalStatus == WorkflowAwaitingInput && wf.PendingInput != nil {
+		m.registerPendingInput(ctx, wf)
+	}
 }
 
 // ============================================================================
@@ -591,9 +681,26 @@ func (m *Manager) Recover(ctx context.Context) (*RecoveryResult, error) {
 	var result *RecoveryResult
 	var recoverErr error
 	m.recoverOnce.Do(func() {
-		result, recoverErr = m.recover(ctx)
+		result, recoverErr = m.recoverWithFilter(ctx, "all", nil)
 	})
 	return result, recoverErr
+}
+
+// RecoverForBot 仅恢复归属指定 botID 的非终态工作流，供多 Bot 环境下按 Bot 引擎精确分派。
+func (m *Manager) RecoverForBot(ctx context.Context, botID string) (*RecoveryResult, error) {
+	return m.recoverWithFilter(ctx, botID, func(wf *Workflow) bool {
+		return wf != nil && wf.BotID == botID
+	})
+}
+
+// RecoverExcludingBots 仅恢复 BotID 为空的历史工作流。
+// 已归属某个 Bot 的工作流必须由该 Bot 自己的引擎恢复，避免跑进其他 Bot 的工作区。
+// exclude 保留给调用方传入当前在线 Bot 集合，便于日志与后续扩展；过滤本身只看空 BotID。
+func (m *Manager) RecoverExcludingBots(ctx context.Context, exclude map[string]bool) (*RecoveryResult, error) {
+	_ = exclude
+	return m.recoverWithFilter(ctx, "unowned", func(wf *Workflow) bool {
+		return wf != nil && wf.BotID == ""
+	})
 }
 
 // ============================================================================
@@ -628,13 +735,49 @@ func (m *Manager) StartSweeper(ctx context.Context) {
 // SweepStale 扫描非终态工作流，将超过无进展阈值者强制失败。
 // 供 StartSweeper 周期调用，也可手动触发调试。
 func (m *Manager) SweepStale(ctx context.Context) {
+	m.SweepStaleForBot(ctx, "")
+}
+
+// SweepStaleForBot 扫描归属指定 botID（为空时扫描全部）的非终态与 awaiting_input 工作流并清理卡死/过期项。
+func (m *Manager) SweepStaleForBot(ctx context.Context, botID string) {
 	wfs, err := m.repo.FindNonTerminal()
 	if err != nil {
 		m.logger.Warnw("stuck-watchdog: failed to list workflows", "error", err)
 		return
 	}
+	if awaiting, aerr := m.repo.FindByStatus(WorkflowAwaitingInput); aerr == nil && len(awaiting) > 0 {
+		wfs = append(wfs, awaiting...)
+	}
+	m.sweepStaleWorkflows(wfs, func(wf *Workflow) bool {
+		return botID == "" || wf.BotID == botID
+	})
+}
+
+// SweepStaleUnownedOrOffline 扫描空 BotID 以及归属当前未在线 Bot 的卡死工作流。
+// 强制失败只更新工作流状态，不在其他 Bot 的工作区里续跑，因此可以由兜底引擎执行。
+func (m *Manager) SweepStaleUnownedOrOffline(ctx context.Context, online map[string]bool) {
+	wfs, err := m.repo.FindNonTerminal()
+	if err != nil {
+		m.logger.Warnw("stuck-watchdog: failed to list workflows", "error", err)
+		return
+	}
+	if awaiting, aerr := m.repo.FindByStatus(WorkflowAwaitingInput); aerr == nil && len(awaiting) > 0 {
+		wfs = append(wfs, awaiting...)
+	}
+	m.sweepStaleWorkflows(wfs, func(wf *Workflow) bool {
+		if wf.BotID == "" {
+			return true
+		}
+		return online == nil || !online[wf.BotID]
+	})
+}
+
+func (m *Manager) sweepStaleWorkflows(wfs []*Workflow, match func(*Workflow) bool) {
 	now := time.Now()
 	for _, wf := range wfs {
+		if wf == nil || (match != nil && !match(wf)) {
+			continue
+		}
 		// 配额暂停窗口内：不按「无进展」判死。工作流在等上游配额恢复，
 		// 由配额续跑看门狗（StartQuotaWatch）到点拉起，强行判死会丢掉已完成的产物。
 		if wf.QuotaResumeAt != nil && now.Before(*wf.QuotaResumeAt) {
@@ -644,11 +787,27 @@ func (m *Manager) SweepStale(ctx context.Context) {
 		if maxAge <= 0 {
 			continue
 		}
-		age := now.Sub(wf.UpdatedAt)
+		ref := wf.UpdatedAt
+		if wf.Status == WorkflowAwaitingInput && wf.PendingInput != nil && !wf.PendingInput.RequestedAt.IsZero() {
+			ref = wf.PendingInput.RequestedAt
+		}
+		age := now.Sub(ref)
 		if age <= maxAge {
 			continue
 		}
 		m.forceFailStale(wf, age)
+	}
+
+	// 顺带按保留期清理过期工作流事件（限流每小时最多执行一次），防止 SQLite 长期膨胀。
+	if m.eventStore != nil {
+		last := m.lastEventPrune.Load()
+		if last == 0 || now.Sub(time.Unix(0, last)) >= time.Hour {
+			if m.lastEventPrune.CompareAndSwap(last, now.UnixNano()) {
+				if err := m.eventStore.PruneOlderThan(now.Add(-defaultEventRetention)); err != nil {
+					m.logger.Warnw("stuck-watchdog: failed to prune expired workflow events", "error", err)
+				}
+			}
+		}
 	}
 }
 
@@ -703,6 +862,35 @@ func (m *Manager) StartQuotaWatch(ctx context.Context) {
 // ResumeQuotaInterrupted 扫描并续跑所有「配额窗口已到期」的 interrupted 工作流。
 // 供 StartQuotaWatch 周期调用，也可手动触发调试。
 func (m *Manager) ResumeQuotaInterrupted(ctx context.Context) {
+	m.ResumeQuotaInterruptedForBot(ctx, "")
+}
+
+// ResumeQuotaInterruptedForBot 扫描并续跑归属指定 botID（为空时全部）的配额到期工作流。
+func (m *Manager) ResumeQuotaInterruptedForBot(ctx context.Context, botID string) {
+	m.resumeQuotaInterruptedMatching(func(wf *Workflow) bool {
+		return botID == "" || wf.BotID == botID
+	}, true)
+}
+
+// ResumeQuotaInterruptedEmptyBotID 仅续跑 BotID 为空的历史配额工作流，供兜底引擎处理。
+func (m *Manager) ResumeQuotaInterruptedEmptyBotID(ctx context.Context) {
+	m.resumeQuotaInterruptedMatching(func(wf *Workflow) bool {
+		return wf.BotID == ""
+	}, true)
+}
+
+// HeartbeatQuotaInterruptedOffline 为归属未在线 Bot 的配额工作流投喂心跳，但不在其他
+// Bot 引擎上续跑，避免工作流进入错误的工作区。所属 Bot 重新上线后再由该引擎拉起。
+func (m *Manager) HeartbeatQuotaInterruptedOffline(ctx context.Context, online map[string]bool) {
+	m.resumeQuotaInterruptedMatching(func(wf *Workflow) bool {
+		if wf.BotID == "" {
+			return false
+		}
+		return online == nil || !online[wf.BotID]
+	}, false)
+}
+
+func (m *Manager) resumeQuotaInterruptedMatching(match func(*Workflow) bool, resumeDue bool) {
 	wfs, err := m.repo.FindNonTerminal()
 	if err != nil {
 		m.logger.Warnw("quota-watchdog: failed to list workflows", "error", err)
@@ -710,6 +898,9 @@ func (m *Manager) ResumeQuotaInterrupted(ctx context.Context) {
 	}
 	now := time.Now()
 	for _, wf := range wfs {
+		if wf == nil || (match != nil && !match(wf)) {
+			continue
+		}
 		if wf.Status != WorkflowInterrupted {
 			continue
 		}
@@ -725,40 +916,54 @@ func (m *Manager) ResumeQuotaInterrupted(ctx context.Context) {
 			m.feedQuotaWatchdog(wf)
 			continue
 		}
+		if !resumeDue {
+			// 所属 Bot 未在线：到期后继续心跳，等待该 Bot 引擎接管，绝不跨引擎续跑。
+			m.feedQuotaWatchdog(wf)
+			continue
+		}
 		// 配额窗口已到期：拉起续跑（resumeQuotaInterrupted 内部 Save 同样刷新 UpdatedAt）。
 		m.resumeQuotaInterrupted(wf)
 	}
 }
 
 // feedQuotaWatchdog 在配额等待期间向卡死看门狗（SweepStale）投喂心跳：仅调用
-// repo.Save 刷新 UpdatedAt，不改动任何业务状态。SweepStale 据此看到工作流「仍在
-// 活跃等待」，不会按 interruptedStaleMaxAge=30min 误判为卡死；而续跑仍由
-// ResumeQuotaInterrupted 的到期分支按 QuotaResumeAt 触发。这是「无职守」续跑的
-// 双保险（第一道是 SweepStale 的 now.Before(QuotaResumeAt) 跳过）。
+// SaveWithOptions(ExpectedRevision) 刷新 UpdatedAt，避免旧快照覆写并发 Resume/Terminate 后的状态。
 func (m *Manager) feedQuotaWatchdog(wf *Workflow) {
-	// 仅在距上次落库超过最小心跳间隔时才重写，避免 5h 等待期内每 30s 全量写库。
-	// 间隔（10min）远小于卡死阈值（30min），安全性不受影响。
 	if time.Since(wf.UpdatedAt) < quotaHeartbeatMinInterval {
 		return
 	}
-	if err := m.repo.Save(wf); err != nil {
-		m.logger.Warnw("quota-watchdog: failed to feed heartbeat", "workflow_id", wf.ID, "error", err)
+	if err := m.repo.SaveWithOptions(wf, SaveOptions{ExpectedRevision: wf.Revision}); err != nil {
+		m.logger.Debugw("quota-watchdog: skipped heartbeat save", "workflow_id", wf.ID, "error", err)
 	}
 }
 
 // resumeQuotaInterrupted 把单个配额暂停到期的工作流重新拉起调度。
 //
-// 关键：只清掉配额暂停标记和 pending 节点的配额错误，已 completed 节点的产物
-// 原样保留；清空 QuotaResumeAt 让 Sweeper 恢复常规无进展监控。若 DAG 编译失败
-// （极少见）则按失败收尾。
+// 关键：先原子占位 m.running[wf.ID]，再重载校验与落库，防止与手动 Resume / Steer 并发拉起双调度器。
 func (m *Manager) resumeQuotaInterrupted(wf *Workflow) {
-	// 已有在跑实例则不重复拉起（防止与 Recover / 手动重试撞车）。
 	m.mu.Lock()
 	if _, ok := m.running[wf.ID]; ok {
 		m.mu.Unlock()
 		return
 	}
+	slot := &runningInstance{}
+	m.running[wf.ID] = slot
 	m.mu.Unlock()
+
+	releaseSlot := func() {
+		m.mu.Lock()
+		if cur, ok := m.running[wf.ID]; ok && cur == slot {
+			delete(m.running, wf.ID)
+		}
+		m.mu.Unlock()
+	}
+
+	latest, err := m.repo.Get(wf.ID)
+	if err != nil || latest == nil || latest.Status != WorkflowInterrupted {
+		releaseSlot()
+		return
+	}
+	wf = latest
 
 	wf.EnsureIndex()
 	if !wf.Compiled() {
@@ -768,21 +973,23 @@ func (m *Manager) resumeQuotaInterrupted(wf *Workflow) {
 			wf.Status = WorkflowFailed
 			wf.Error = fmt.Sprintf("DAG 编译失败: %s", err.Error())
 			wf.QuotaResumeAt = nil
-			if err := m.repo.Save(wf); err != nil {
+			if err := m.repo.SaveWithOptions(wf, SaveOptions{ExpectedRevision: wf.Revision}); err != nil {
 				m.logger.Errorw("quota-watchdog: failed to persist failed workflow", "error", err)
 			}
 			m.metrics.Failed.Add(1)
+			releaseSlot()
 			return
 		}
 	}
 
 	// 重置：清掉配额暂停标记、恢复 pending 节点状态。
+	m.detectConfigDrift(wf)
 	wf.Status = WorkflowRunning
 	wf.QuotaResumeAt = nil
+	wf.CriteriaVerdicts = nil
 	resetCount := 0
 	for _, n := range wf.Nodes {
 		if n.Status == NodePending {
-			// 配额暂停期间被设回 pending 的节点：清掉配额错误信息即可续跑。
 			if n.Error != "" {
 				n.Error = ""
 				n.StartedAt = nil
@@ -791,20 +998,32 @@ func (m *Manager) resumeQuotaInterrupted(wf *Workflow) {
 			}
 		}
 	}
-	if err := m.repo.Save(wf); err != nil {
-		m.logger.Errorw("quota-watchdog: failed to persist resumed workflow", "error", err)
+	if err := m.repo.SaveWithOptions(wf, SaveOptions{ExpectedRevision: wf.Revision}); err != nil {
+		m.logger.Warnw("quota-watchdog: failed to persist resumed workflow", "workflow_id", wf.ID, "error", err)
+		releaseSlot()
 		return
 	}
 
-	// 重新拉起调度（与崩溃恢复同一套模式：先注册再启动）。
 	bgCtx, cancel := context.WithCancel(workflowBaseContext(wf))
 	done := make(chan struct{})
 	m.mu.Lock()
-	m.running[wf.ID] = &runningInstance{
-		wf:     wf,
-		cancel: cancel,
-		done:   done,
+	cur, ok := m.running[wf.ID]
+	if !ok || cur != slot {
+		m.mu.Unlock()
+		cancel()
+		return
 	}
+	if slot.stop {
+		markWorkflowTerminated(wf)
+		delete(m.running, wf.ID)
+		m.mu.Unlock()
+		cancel()
+		_ = m.repo.Save(wf)
+		return
+	}
+	slot.wf = wf
+	slot.cancel = cancel
+	slot.done = done
 	m.mu.Unlock()
 
 	go func(wf *Workflow) {
@@ -820,7 +1039,7 @@ func (m *Manager) resumeQuotaInterrupted(wf *Workflow) {
 				m.emitWorkflowEvent(context.Background(), wf.ID, outbound.EventWorkflowFailed, map[string]any{
 					"error": wf.Error,
 				})
-				m.cleanupRunning(wf.ID)
+				m.cleanupRunningInstance(wf.ID, slot)
 			}
 		}()
 		m.metrics.Running.Add(1)
@@ -832,23 +1051,54 @@ func (m *Manager) resumeQuotaInterrupted(wf *Workflow) {
 		"workflow_id", wf.ID, "reset_pending", resetCount)
 }
 
-// forceFailStale 强制终止一个长时间无进展的工作流。
+// forceFailStale 强制终止一个长时间无进展（或 awaiting_input 超过 24h 未获答）的工作流。
 func (m *Manager) forceFailStale(wf *Workflow, age time.Duration) {
 	prevStatus := wf.Status
 
-	// 若存在在跑实例，取消其 goroutine（被卡死的 LLM 调用会随 ctx 取消而返回）。
+	var pendingQIDs []string
+	if wf.PendingInput != nil && wf.PendingInput.QuestionID != "" {
+		pendingQIDs = append(pendingQIDs, wf.PendingInput.QuestionID)
+	}
+	for _, qreq := range wf.PendingInputQueue {
+		if qreq != nil && qreq.QuestionID != "" {
+			pendingQIDs = append(pendingQIDs, qreq.QuestionID)
+		}
+	}
+	wf.PendingInput = nil
+	wf.PendingInputQueue = nil
+
+	wf.Status = WorkflowFailed
+	if prevStatus == WorkflowAwaitingInput {
+		wf.Error = fmt.Sprintf("工作流等待用户输入已超过 %.0f 小时未收到回答，已自动超时关闭。可重新恢复或重新提交。", age.Hours())
+	} else {
+		wf.Error = fmt.Sprintf("工作流长时间无进展（约 %.0f 分钟无状态更新），已被卡死看门狗自动终止，疑似分析/执行卡死。可重新提交。", age.Minutes())
+	}
+	now := time.Now()
+	wf.FinishedAt = &now
+	wf.ClearAnalyzeMessage()
+
+	if err := m.repo.SaveWithOptions(wf, SaveOptions{ExpectedRevision: wf.Revision}); err != nil {
+		m.logger.Warnw("stuck-watchdog: skipped forced-fail save (concurrent update)", "workflow_id", wf.ID, "error", err)
+		return
+	}
+
+	// CAS 落盘成功后，标记在跑实例为 forceFailed 并取消其 ctx，确保 runScheduler 收尾时不重复发终态事件/计指标/续跑。
 	m.mu.Lock()
-	if inst, ok := m.running[wf.ID]; ok && inst.cancel != nil {
-		inst.cancel()
+	if inst, ok := m.running[wf.ID]; ok {
+		inst.forceFailed = true
+		if inst.scheduler != nil {
+			inst.scheduler.Terminate()
+		}
+		if inst.cancel != nil {
+			inst.cancel()
+		}
 	}
 	m.mu.Unlock()
 
-	wf.Status = WorkflowFailed
-	wf.Error = fmt.Sprintf("工作流长时间无进展（约 %.0f 分钟无状态更新），已被卡死看门狗自动终止，疑似分析/执行卡死。可重新提交。", age.Minutes())
-	if err := m.repo.Save(wf); err != nil {
-		m.logger.Errorw("stuck-watchdog: failed to persist forced-fail", "workflow_id", wf.ID, "error", err)
-		return
+	for _, qid := range pendingQIDs {
+		m.cancelPendingInput(qid)
 	}
+
 	m.metrics.Failed.Add(1)
 	m.emitWorkflowEvent(context.Background(), wf.ID, outbound.EventWorkflowFailed, map[string]any{
 		"error":  wf.Error,
@@ -859,41 +1109,58 @@ func (m *Manager) forceFailStale(wf *Workflow, age time.Duration) {
 		"workflow_id", wf.ID, "prev_status", string(prevStatus), "age_min", age.Minutes())
 }
 
-func (m *Manager) recover(ctx context.Context) (*RecoveryResult, error) {
+func (m *Manager) recoverWithFilter(ctx context.Context, scopeLabel string, matchBot func(*Workflow) bool) (*RecoveryResult, error) {
 	workflows, err := m.repo.FindNonTerminal()
 	if err != nil {
 		return nil, errs.Wrap(err, "failed to find non-terminal workflows")
 	}
 
+	if matchBot != nil {
+		filtered := make([]*Workflow, 0, len(workflows))
+		for _, wf := range workflows {
+			if wf != nil && matchBot(wf) {
+				filtered = append(filtered, wf)
+			}
+		}
+		workflows = filtered
+	}
+
 	result := &RecoveryResult{Total: len(workflows)}
-	m.logger.Infow("starting crash recovery", "non_terminal_count", len(workflows))
+	m.logger.Infow("starting crash recovery", "non_terminal_count", len(workflows), "scope", scopeLabel)
 
 	for _, wf := range workflows {
 		result.WorkflowIDs = append(result.WorkflowIDs, wf.ID)
 
-		// 跳过正在运行中的工作流（可能是 Recover 被重复调用）
-		m.mu.RLock()
-		_, isRunning := m.running[wf.ID]
-		m.mu.RUnlock()
-		if isRunning {
-			m.logger.Infow("workflow already running, skipping recovery",
-				"workflow_id", wf.ID)
-			continue
-		}
-
-		// 配额暂停窗口内：不打断恢复流程去立即续跑。崩溃重启后，处于 interrupted 且
-		// QuotaResumeAt 仍在未来的工作流应当留给配额续跑看门狗到点再拉起——否则会无视
-		// 「遇到 429 等待到对应时间再重试」的语义，在配额仍耗尽的窗口里立刻重整续跑、白白
-		// 撞墙（且重置等待时钟）。SweepStale 已对 QuotaResumeAt 未来者跳过氧化，故此处
-		// 直接跳过即可，看门狗会接管。
+		// 配额暂停窗口内：留给配额续跑看门狗到点再拉起。
 		if wf.Status == WorkflowInterrupted && wf.QuotaResumeAt != nil && time.Now().Before(*wf.QuotaResumeAt) {
 			m.logger.Infow("crash recovery: leaving quota-parked workflow for watchdog",
 				"workflow_id", wf.ID, "resume_at", wf.QuotaResumeAt.Format(time.RFC3339))
 			continue
 		}
 
+		// 先占位再恢复，避免 Bot 启动恢复与进程级 Recover 并发拉起同一条工作流。
+		m.mu.Lock()
+		if _, isRunning := m.running[wf.ID]; isRunning {
+			m.mu.Unlock()
+			m.logger.Infow("workflow already running, skipping recovery",
+				"workflow_id", wf.ID)
+			continue
+		}
+		claim := &runningInstance{}
+		m.running[wf.ID] = claim
+		m.mu.Unlock()
+		releaseClaim := func() {
+			m.mu.Lock()
+			if cur, ok := m.running[wf.ID]; ok && cur == claim {
+				delete(m.running, wf.ID)
+			}
+			m.mu.Unlock()
+		}
+
 		// 标记为 interrupted（恢复前的中间态）
 		prevStatus := wf.Status
+		m.detectConfigDrift(wf)
+		wf.CriteriaVerdicts = nil
 		wf.Status = WorkflowInterrupted
 		_ = m.repo.Save(wf)
 
@@ -907,17 +1174,18 @@ func (m *Manager) recover(ctx context.Context) (*RecoveryResult, error) {
 
 			bgCtx, cancel := context.WithCancel(workflowBaseContext(wf))
 			done := make(chan struct{})
-
-			// 先注册再启动，确保 runScheduler 能找到 instance
-			m.mu.Lock()
-			m.running[wf.ID] = &runningInstance{
+			inst := &runningInstance{
 				wf:     wf,
 				cancel: cancel,
 				done:   done,
 			}
+
+			// 先注册再启动，确保 runScheduler 能找到 instance
+			m.mu.Lock()
+			m.running[wf.ID] = inst
 			m.mu.Unlock()
 
-			go func() {
+			go func(wf *Workflow, inst *runningInstance) {
 				defer close(done)
 				defer func() {
 					if r := recover(); r != nil {
@@ -930,11 +1198,11 @@ func (m *Manager) recover(ctx context.Context) (*RecoveryResult, error) {
 						m.emitWorkflowEvent(context.Background(), wf.ID, outbound.EventWorkflowFailed, map[string]any{
 							"error": wf.Error,
 						})
-						m.cleanupRunning(wf.ID)
+						m.cleanupRunningInstance(wf.ID, inst)
 					}
 				}()
 				m.analyzeAndRun(bgCtx, wf, 0)
-			}()
+			}(wf, inst)
 
 			result.Reanalyzed++
 			continue
@@ -956,13 +1224,17 @@ func (m *Manager) recover(ctx context.Context) (*RecoveryResult, error) {
 				_ = m.repo.Save(wf)
 				m.metrics.Failed.Add(1)
 				result.Failed++
+				releaseClaim()
 				continue
 			}
 		}
 		resetCount := 0
+		now := time.Now()
 		for _, n := range wf.Nodes {
 			if !n.Status.IsTerminal() && n.Status != NodePending {
-				// running/reviewing/ready → pending（执行被中断）
+				if n.Status == NodeRunning || n.Status == NodeReviewing {
+					markInterrupted(n, now)
+				}
 				n.Status = NodePending
 				n.Error = ""
 				n.RetryCount = 0
@@ -979,23 +1251,24 @@ func (m *Manager) recover(ctx context.Context) (*RecoveryResult, error) {
 			m.logger.Errorw("failed to save recovered workflow",
 				"workflow_id", wf.ID, "error", err)
 			result.Failed++
+			releaseClaim()
 			continue
 		}
 
 		// 恢复调度执行
 		bgCtx, cancel := context.WithCancel(workflowBaseContext(wf))
 		done := make(chan struct{})
-
-		// 先注册再启动，确保 runScheduler 能找到 instance
-		m.mu.Lock()
-		m.running[wf.ID] = &runningInstance{
+		inst := &runningInstance{
 			wf:     wf,
 			cancel: cancel,
 			done:   done,
 		}
+
+		m.mu.Lock()
+		m.running[wf.ID] = inst
 		m.mu.Unlock()
 
-		go func(wf *Workflow) {
+		go func(wf *Workflow, inst *runningInstance) {
 			defer close(done)
 			defer func() {
 				if r := recover(); r != nil {
@@ -1008,25 +1281,26 @@ func (m *Manager) recover(ctx context.Context) (*RecoveryResult, error) {
 					m.emitWorkflowEvent(context.Background(), wf.ID, outbound.EventWorkflowFailed, map[string]any{
 						"error": wf.Error,
 					})
-					m.cleanupRunning(wf.ID)
+					m.cleanupRunningInstance(wf.ID, inst)
 				}
 			}()
 			m.metrics.Running.Add(1)
 			defer m.metrics.Running.Add(-1)
 
 			m.runScheduler(bgCtx, wf, 0)
-		}(wf)
+		}(wf, inst)
 
 		result.Resumed++
 	}
 
-	// 续跑恢复：崩溃若发生在「工作流已完成、续跑 agent 回复尚未落库」之间，
-	// 重启后 agent 上下文随引擎关闭而丢失，续跑回复永远不会产生。扫描终态且
-	// NeedsContinuation==true 的工作流，重新注入续跑消息（仅一次），把丢失的
-	// 续跑补回来，避免「工作流跑完但 agent 没继续」的悬浮态。
-	m.recoverContinuations(ctx, result)
+	// 对账 awaiting_input 工作流：清理超过 24h 的过期挂起流，并确保未过期问题已在 interaction 注册。
+	m.reconcileAwaitingInputs(ctx, matchBot)
+
+	// 续跑恢复：按同一 matchBot 谓词过滤，避免多 Bot 下重复扫描或跨引擎抢跑续跑回调。
+	m.recoverContinuations(ctx, matchBot, result)
 
 	m.logger.Infow("crash recovery complete",
+		"scope", scopeLabel,
 		"total", result.Total,
 		"resumed", result.Resumed,
 		"reanalyzed", result.Reanalyzed,
@@ -1067,7 +1341,7 @@ func continuationRecoverySkipReason(wf *Workflow, now time.Time) string {
 
 // recoverContinuations 续跑恢复：对「续跑回合被重启打断」的终态工作流重新注入续跑消息（至多一次），
 // 其余带标记的工作流（旧语义标记、已恢复过、过旧）只清除标记、不注入。
-func (m *Manager) recoverContinuations(ctx context.Context, result *RecoveryResult) {
+func (m *Manager) recoverContinuations(_ context.Context, matchBot func(*Workflow) bool, result *RecoveryResult) {
 	wfs, err := m.repo.FindNeedingContinuation()
 	if err != nil {
 		m.logger.Warnw("continuation recovery: failed to scan workflows", "error", err)
@@ -1076,20 +1350,22 @@ func (m *Manager) recoverContinuations(ctx context.Context, result *RecoveryResu
 	if len(wfs) == 0 {
 		return
 	}
-	m.logger.Infow("continuation recovery: found workflows flagged for continuation", "count", len(wfs))
 	now := time.Now()
 	for _, wf := range wfs {
+		if wf == nil || (matchBot != nil && !matchBot(wf)) {
+			continue
+		}
 		if reason := continuationRecoverySkipReason(wf, now); reason != "" {
 			m.logger.Infow("continuation recovery: skipping, clearing flag",
 				"workflow_id", wf.ID, "status", wf.Status, "reason", reason, "session_id", wf.SessionID)
 			wf.NeedsContinuation = false
-			if err := m.repo.Save(wf); err != nil {
+			if err := m.repo.SaveWithOptions(wf, SaveOptions{ExpectedRevision: wf.Revision}); err != nil {
 				m.logger.Warnw("continuation recovery: failed to clear needs_continuation flag",
 					"workflow_id", wf.ID, "error", err)
 			}
 			continue
 		}
-		fn := m.onWorkflowCompleted
+		fn := m.completionCallback()
 		if fn == nil {
 			m.logger.Warnw("continuation recovery: no continuation callback (bot not started?), skipping",
 				"workflow_id", wf.ID)
@@ -1098,7 +1374,7 @@ func (m *Manager) recoverContinuations(ctx context.Context, result *RecoveryResu
 		// 先落库恢复计数再注入：即便注入过程中再次崩溃，也不会在下次启动时重复注入。
 		wf.ContinuationRecoveries++
 		wf.NeedsContinuation = false
-		if err := m.repo.Save(wf); err != nil {
+		if err := m.repo.SaveWithOptions(wf, SaveOptions{ExpectedRevision: wf.Revision}); err != nil {
 			m.logger.Warnw("continuation recovery: failed to persist recovery count, skipping",
 				"workflow_id", wf.ID, "error", err)
 			continue
@@ -1134,6 +1410,19 @@ type StatusResult struct {
 	// WriteConflicts 检测到的并发写冲突。
 	// 面板走轮询 REST 拿到的是本结构，冲突必须在这里才能被用户看到。
 	WriteConflicts []WriteConflict `json:"writeConflicts,omitempty"`
+
+	// PlanPartial 为 true 表示规划阶段仅从闭合 <result> 的残缺 JSON 中部分挽救出节点。
+	PlanPartial bool `json:"planPartial,omitempty"`
+
+	// Caveats 终态保留意见清单（残缺规划、降级完成节点、中断恢复、并发写冲突）。
+	Caveats []string `json:"caveats,omitempty"`
+
+	// PendingInput 当工作流处于 awaiting_input 时返回当前等待用户回答的问题详情。
+	PendingInput *WorkflowInputRequest `json:"pendingInput,omitempty"`
+
+	// AcceptanceCriteria / CriteriaVerdicts GoalMode 需求级验收清单与逐项证据裁决。
+	AcceptanceCriteria []AcceptanceCriterion `json:"acceptanceCriteria,omitempty"`
+	CriteriaVerdicts   []CriterionVerdict    `json:"criteriaVerdicts,omitempty"`
 }
 
 // ProgressInfo 是工作流进度信息。
@@ -1217,7 +1506,12 @@ func (m *Manager) GetStatus(wfID string) (*StatusResult, error) {
 
 		// 并发写冲突：默认并行 3 节点共享同一工作区且无文件锁，
 		// 冲突必须能在详情接口看到，否则用户面对「结果莫名不对」毫无头绪。
-		WriteConflicts: wf.WriteConflicts,
+		WriteConflicts:     wf.WriteConflicts,
+		PlanPartial:        wf.PlanPartial,
+		Caveats:            append([]string(nil), wf.Caveats...),
+		PendingInput:       cloneInputRequest(wf.PendingInput),
+		AcceptanceCriteria: cloneAcceptanceCriteria(wf.AcceptanceCriteria),
+		CriteriaVerdicts:   cloneCriteriaVerdicts(wf.CriteriaVerdicts),
 	}, nil
 }
 
@@ -1277,17 +1571,24 @@ func (m *Manager) workflowStopRequested(wfID string) bool {
 // goroutine from later marking the workflow failed.
 func (m *Manager) finishAnalysisTerminated(ctx context.Context, wf *Workflow, cause error) {
 	m.logger.Infow("analysis terminated", "workflow_id", wf.ID, "error", cause)
+	alreadyRequested := m.workflowStopRequested(wf.ID)
 	if wf.Status != WorkflowTerminated {
 		wf.Status = WorkflowTerminated
-		wf.Error = "分析阶段被终止（需求分析未完成）"
+		if wf.Error == "" {
+			wf.Error = "分析阶段被终止（需求分析未完成）"
+		}
 		now := time.Now()
 		wf.FinishedAt = &now
 		_ = m.repo.Save(wf)
-		m.metrics.Terminated.Add(1)
+		if !alreadyRequested {
+			m.metrics.Terminated.Add(1)
+		}
 	}
-	m.emitWorkflowEvent(ctx, wf.ID, outbound.EventWorkflowTerminated, map[string]any{
-		"error": wf.Error,
-	})
+	if !alreadyRequested {
+		m.emitWorkflowEvent(ctx, wf.ID, outbound.EventWorkflowTerminated, map[string]any{
+			"error": wf.Error,
+		})
+	}
 	m.cleanupRunning(wf.ID)
 }
 
@@ -1315,31 +1616,61 @@ func (m *Manager) Terminate(wfID string) error {
 		return errs.Conflict(fmt.Sprintf("workflow %s is already %s", wfID, wf.Status))
 	}
 
+	var pendingQIDs []string
+	if wf.PendingInput != nil && wf.PendingInput.QuestionID != "" {
+		pendingQIDs = append(pendingQIDs, wf.PendingInput.QuestionID)
+	}
+	for _, qreq := range wf.PendingInputQueue {
+		if qreq != nil && qreq.QuestionID != "" {
+			pendingQIDs = append(pendingQIDs, qreq.QuestionID)
+		}
+	}
+
 	m.mu.Lock()
 	inst := m.running[wfID]
-	schedulerRunning := false
+	var (
+		sched  *Scheduler
+		cancel context.CancelFunc
+	)
 	if inst != nil {
 		inst.stop = true
-		if inst.scheduler != nil {
-			schedulerRunning = true
-			inst.scheduler.Terminate()
-		}
-		if inst.cancel != nil {
-			inst.cancel()
-		}
-		if inst.wf != nil {
-			wf = inst.wf
-		}
+		sched = inst.scheduler
+		cancel = inst.cancel
 	}
 	m.mu.Unlock()
 
-	// The scheduler marks the live workflow under its own lock. When it is
-	// not running yet, mark the record here so a crash cannot revive it.
+	schedulerRunning := sched != nil
+	if schedulerRunning {
+		// Take a deep-cloned snapshot under the scheduler's mutex so we never
+		// pass the live s.wf pointer into m.repo.Save (which mutates UpdatedAt
+		// and JSON-marshals concurrently with Scheduler.Run).
+		wf = sched.terminateAndSnapshot()
+	}
+	if cancel != nil {
+		cancel()
+	}
+
+	// When no scheduler owns the workflow yet (analyzing phase or orphaned DB
+	// row), mark the private copy loaded from m.repo.Get so a crash cannot
+	// revive it without touching inst.wf concurrently.
+	if wf.PendingInput != nil && wf.PendingInput.QuestionID != "" {
+		pendingQIDs = append(pendingQIDs, wf.PendingInput.QuestionID)
+	}
+	for _, qreq := range wf.PendingInputQueue {
+		if qreq != nil && qreq.QuestionID != "" {
+			pendingQIDs = append(pendingQIDs, qreq.QuestionID)
+		}
+	}
+	wf.PendingInput = nil
+	wf.PendingInputQueue = nil
 	if !schedulerRunning {
 		markWorkflowTerminated(wf)
 	}
 	if err := m.repo.Save(wf); err != nil {
 		return errs.Wrap(err, "failed to persist terminated workflow")
+	}
+	for _, qid := range pendingQIDs {
+		m.cancelPendingInput(qid)
 	}
 	m.emitWorkflowEvent(context.Background(), wfID, outbound.EventWorkflowTerminated, map[string]any{
 		"error": wf.Error,
@@ -1364,6 +1695,8 @@ func markWorkflowTerminated(wf *Workflow) {
 	if wf.Error == "" {
 		wf.Error = "workflow terminated"
 	}
+	wf.PendingInput = nil
+	wf.PendingInputQueue = nil
 	now := time.Now()
 	if wf.FinishedAt == nil {
 		wf.FinishedAt = &now
@@ -1388,13 +1721,20 @@ type ControlAction string
 
 const (
 	ActionRetry     ControlAction = "retry"
+	ActionPause     ControlAction = "pause"
+	ActionResume    ControlAction = "resume"
+	ActionSteer     ControlAction = "steer"
+	ActionAnswer    ControlAction = "answer"
 	ActionTerminate ControlAction = "terminate"
 )
 
 // ControlRequest 是控制操作请求。
 type ControlRequest struct {
-	Action ControlAction `json:"action"`           // "retry" or "terminate"
-	NodeID string        `json:"nodeId,omitempty"` // retry 时指定节点 ID
+	Action      ControlAction `json:"action"`                // "retry", "pause", "resume", "steer", "answer", or "terminate"
+	NodeID      string        `json:"nodeId,omitempty"`      // retry 时指定节点 ID
+	Message     string        `json:"message,omitempty"`     // steer 时的纠偏指导文案，或 answer 时的用户自由文本回答
+	SelectedIDs []string      `json:"selectedIds,omitempty"` // answer 时选中的选项 ID 列表
+	Force       bool          `json:"force,omitempty"`       // steer 时是否立即取消在途节点（默认 false 优雅等待）
 }
 
 // ControlResult 是控制操作结果。
@@ -1412,7 +1752,7 @@ func (m *Manager) Control(ctx context.Context, wfID string, req ControlRequest) 
 	defer span.End()
 
 	m.mu.RLock()
-	inst, ok := m.running[wfID]
+	_, ok := m.running[wfID]
 	m.mu.RUnlock()
 
 	// 验证工作流存在
@@ -1423,6 +1763,63 @@ func (m *Manager) Control(ctx context.Context, wfID string, req ControlRequest) 
 	wf.EnsureIndex()
 
 	switch req.Action {
+	case ActionPause:
+		if err := m.Pause(wfID); err != nil {
+			return nil, err
+		}
+		return &ControlResult{
+			WorkflowID: wfID,
+			Action:     string(ActionPause),
+			Success:    true,
+			Message:    "暂停信号已发送，正在等待在途节点自然完成后暂停...",
+		}, nil
+
+	case ActionResume:
+		if err := m.Resume(wfID); err != nil {
+			return nil, err
+		}
+		return &ControlResult{
+			WorkflowID: wfID,
+			Action:     string(ActionResume),
+			Success:    true,
+			Message:    "工作流已恢复执行",
+		}, nil
+
+	case ActionSteer:
+		res, err := m.Steer(ctx, wfID, SteerRequest{
+			Message: req.Message,
+			Force:   req.Force,
+		})
+		if err != nil {
+			return nil, err
+		}
+		return &ControlResult{
+			WorkflowID: wfID,
+			Action:     string(ActionSteer),
+			Success:    true,
+			Message:    res.Message,
+		}, nil
+
+	case ActionAnswer:
+		ansRes, err := m.AnswerInput(wfID, AnswerInputRequest{
+			SelectedIDs: req.SelectedIDs,
+			FreeText:    req.Message,
+			Via:         "web",
+		})
+		if err != nil {
+			return nil, err
+		}
+		msg := "已提交用户回答并恢复工作流执行"
+		if !ansRes.Resumed {
+			msg = "已记录当前回答，仍有并行节点待补充回答（见最新 pendingInput）"
+		}
+		return &ControlResult{
+			WorkflowID: wfID,
+			Action:     string(ActionAnswer),
+			Success:    true,
+			Message:    msg,
+		}, nil
+
 	case ActionTerminate:
 		// During analysis the bot has not produced any sub-tasks yet. Stopping here
 		// is usually a false alarm (for example treating a slow first token as a stall).
@@ -1449,11 +1846,15 @@ func (m *Manager) Control(ctx context.Context, wfID string, req ControlRequest) 
 			return nil, errs.Newf("node %q not found in workflow %q", req.NodeID, wfID)
 		}
 
-		// 工作流仍在跑：交给活跃 scheduler 处理（它掌握当前的并发与依赖状态）。
-		if ok {
-			m.mu.RLock()
-			scheduler := inst.scheduler
-			m.mu.RUnlock()
+		// 二次核验 m.running[wfID]：若在 m.repo.Get 期间原调度器恰好已收尾退出，自动回落到 restartFromNode。
+		m.mu.RLock()
+		curInst, stillRunning := m.running[wfID]
+		var scheduler *Scheduler
+		if stillRunning && curInst != nil {
+			scheduler = curInst.scheduler
+		}
+		m.mu.RUnlock()
+		if stillRunning {
 			if scheduler != nil {
 				scheduler.SubmitRetry(req.NodeID)
 				return &ControlResult{
@@ -1467,15 +1868,17 @@ func (m *Manager) Control(ctx context.Context, wfID string, req ControlRequest) 
 			return nil, errs.New("任务仍在分析中，暂无可重试的子任务")
 		}
 
-		// 工作流已进入终态（failed/terminated/completed）：调度器早已退出、running
-		// 实例被 cleanupRunning 清理。旧逻辑在此直接报
-		// "workflow is not actively running, cannot retry"，使 UI 上的「重试」按钮
-		// 恰好在最需要它的时刻（节点失败、工作流收尾之后）完全不可用。
-		// 正确做法是重新拉起调度，从该节点续跑。
+		if ok {
+			if latestWF, lerr := m.repo.Get(wfID); lerr == nil && latestWF != nil {
+				latestWF.EnsureIndex()
+				wf = latestWF
+			}
+		}
+
 		return m.restartFromNode(wf, req.NodeID)
 
 	default:
-		return nil, errs.Newf("unknown action: %s (use 'retry' or 'terminate')", req.Action)
+		return nil, errs.Newf("unknown action: %s (use 'retry', 'pause', 'resume', 'steer', 'answer', or 'terminate')", req.Action)
 	}
 }
 
@@ -1499,6 +1902,7 @@ func resetForRetry(wf *Workflow, nodeID string) int {
 			n.Error = ""
 			n.RetryCount = 0
 			n.IterationCount = 0
+			n.TotalAttempts = 0
 			n.StartedAt = nil
 			n.CompletedAt = nil
 		case n.Status == NodeSkipped:
@@ -1515,56 +1919,89 @@ func resetForRetry(wf *Workflow, nodeID string) int {
 	return revived
 }
 
-// restartFromNode 对已进入终态的工作流重新拉起调度，从指定节点续跑。
-//
-// 适用场景：节点失败 → 工作流被判failed → 调度器退出、running 实例被清理。
-// 此时用户点「重试」，不能只把该节点标回 pending 就完事——没有调度器在跑，
-// 没人会去执行它。必须重建调度实例。
-//
-// 重置范围不止目标节点：节点失败时下游会被**级联 skip**，若只重置目标节点，
-// 它跑完后下游仍是 skipped 终态，调度器会直接收尾，整个重试等于白做。
-// 因此这里同时把所有 skipped 节点放回 pending，让它们随依赖满足重新参与调度。
+// restartFromNode 对已停止运行的工作流重新拉起调度，从指定节点续跑。
 func (m *Manager) restartFromNode(wf *Workflow, nodeID string) (*ControlResult, error) {
 	if _, exists := wf.GetNode(nodeID); !exists {
 		return nil, errs.Newf("node %q not found in workflow %q", nodeID, wf.ID)
 	}
 
-	// 防止与已有实例重复启动（例如用户连点两次重试）。
-	m.mu.RLock()
-	_, alreadyRunning := m.running[wf.ID]
-	m.mu.RUnlock()
-	if alreadyRunning {
+	// 原子占位，防止连点两次重试或与并发 Resume 同时拉起双调度器。
+	m.mu.Lock()
+	if _, alreadyRunning := m.running[wf.ID]; alreadyRunning {
+		m.mu.Unlock()
 		return nil, errs.New("工作流已在运行中，无需重启调度")
+	}
+	slot := &runningInstance{}
+	m.running[wf.ID] = slot
+	m.mu.Unlock()
+
+	abandon := func(err error) (*ControlResult, error) {
+		m.mu.Lock()
+		if cur, ok := m.running[wf.ID]; ok && cur == slot {
+			delete(m.running, wf.ID)
+		}
+		m.mu.Unlock()
+		return nil, err
 	}
 
 	wf.EnsureIndex()
 	// 反序列化得到的 workflow 没有编译缓存，调度前必须重新编译。
 	if !wf.Compiled() {
 		if err := wf.Compile(); err != nil {
-			return nil, errs.Wrapf(err, "DAG 编译失败，无法重试")
+			return abandon(errs.Wrapf(err, "DAG 编译失败，无法重试"))
+		}
+	}
+
+	var pendingQIDs []string
+	if wf.PendingInput != nil && wf.PendingInput.QuestionID != "" {
+		pendingQIDs = append(pendingQIDs, wf.PendingInput.QuestionID)
+	}
+	for _, qreq := range wf.PendingInputQueue {
+		if qreq != nil && qreq.QuestionID != "" {
+			pendingQIDs = append(pendingQIDs, qreq.QuestionID)
 		}
 	}
 
 	// 重置目标节点及被级联跳过的下游。
 	revived := resetForRetry(wf, nodeID)
+	m.detectConfigDrift(wf)
+	m.resetDelivered(wf.ID)
 
 	wf.Status = WorkflowRunning
 	wf.Error = ""
 	wf.FinishedAt = nil
-	if err := m.repo.Save(wf); err != nil {
-		return nil, errs.Wrapf(err, "failed to persist workflow before retry")
+	wf.Caveats = nil
+	wf.CriteriaVerdicts = nil
+	wf.PendingInput = nil
+	wf.PendingInputQueue = nil
+	if err := m.repo.SaveWithOptions(wf, SaveOptions{AllowReopen: true}); err != nil {
+		return abandon(errs.Wrapf(err, "failed to persist workflow before retry"))
+	}
+	for _, qid := range pendingQIDs {
+		m.cancelPendingInput(qid)
 	}
 
-	// 重建调度实例（与崩溃恢复同一套模式：先注册再启动，确保 runScheduler 能找到 instance）。
 	bgCtx, cancel := context.WithCancel(workflowBaseContext(wf))
 	done := make(chan struct{})
 
 	m.mu.Lock()
-	m.running[wf.ID] = &runningInstance{
-		wf:     wf,
-		cancel: cancel,
-		done:   done,
+	cur, ok := m.running[wf.ID]
+	if !ok || cur != slot {
+		m.mu.Unlock()
+		cancel()
+		return nil, errs.New("工作流已在运行中，无需重启调度")
 	}
+	if slot.stop {
+		markWorkflowTerminated(wf)
+		delete(m.running, wf.ID)
+		m.mu.Unlock()
+		cancel()
+		_ = m.repo.Save(wf)
+		return nil, errs.Conflict(fmt.Sprintf("workflow %s was terminated", wf.ID))
+	}
+	slot.wf = wf
+	slot.cancel = cancel
+	slot.done = done
 	m.mu.Unlock()
 
 	go func(wf *Workflow) {
@@ -1580,7 +2017,7 @@ func (m *Manager) restartFromNode(wf *Workflow, nodeID string) (*ControlResult, 
 				m.emitWorkflowEvent(context.Background(), wf.ID, outbound.EventWorkflowFailed, map[string]any{
 					"error": wf.Error,
 				})
-				m.cleanupRunning(wf.ID)
+				m.cleanupRunningInstance(wf.ID, slot)
 			}
 		}()
 		m.metrics.Running.Add(1)
@@ -1605,18 +2042,67 @@ func (m *Manager) restartFromNode(wf *Workflow, nodeID string) (*ControlResult, 
 }
 
 func (m *Manager) cleanupRunning(wfID string) {
+	m.cleanupRunningInstance(wfID, nil)
+}
+
+func (m *Manager) cleanupRunningInstance(wfID string, expected *runningInstance) {
+	removed := false
 	m.mu.Lock()
-	delete(m.running, wfID)
+	if cur, ok := m.running[wfID]; ok && (expected == nil || cur == expected) {
+		delete(m.running, wfID)
+		removed = true
+	}
 	m.mu.Unlock()
-	// 终态已交付/已续跑，清理去重标记，避免映射无限增长。
-	m.consumeMu.Lock()
-	delete(m.consumed, wfID)
-	m.consumeMu.Unlock()
+	if removed || expected == nil {
+		m.consumeMu.Lock()
+		delete(m.consumed, wfID)
+		m.consumeMu.Unlock()
+	}
 }
 
 // GetWorkflow 获取工作流领域对象（内部使用）。
 func (m *Manager) GetWorkflow(wfID string) (*Workflow, error) {
 	return m.repo.Get(wfID)
+}
+
+// ListEvents 按单调游标（afterSeq）增量查询指定工作流的持久化事件轨迹。
+// 当工作流不存在时返回 errs.NotFound（对应 HTTP 404）。
+func (m *Manager) ListEvents(wfID string, afterSeq int64, limit int) (*EventListResult, error) {
+	wfID = strings.TrimSpace(wfID)
+	if wfID == "" {
+		return nil, errs.BadRequest("workflow id is required")
+	}
+	if _, err := m.repo.Get(wfID); err != nil {
+		if strings.Contains(strings.ToLower(err.Error()), "not found") {
+			return nil, errs.NotFound(fmt.Sprintf("workflow %s not found", wfID))
+		}
+		return nil, err
+	}
+	if m.eventStore == nil {
+		return &EventListResult{
+			WorkflowID: wfID,
+			Events:     []PersistedWorkflowEvent{},
+			NextSeq:    afterSeq,
+			HasMore:    false,
+		}, nil
+	}
+	events, hasMore, err := m.eventStore.ListAfter(wfID, afterSeq, limit)
+	if err != nil {
+		return nil, err
+	}
+	if events == nil {
+		events = []PersistedWorkflowEvent{}
+	}
+	nextSeq := afterSeq
+	if len(events) > 0 {
+		nextSeq = events[len(events)-1].Seq
+	}
+	return &EventListResult{
+		WorkflowID: wfID,
+		Events:     events,
+		NextSeq:    nextSeq,
+		HasMore:    hasMore,
+	}, nil
 }
 
 // ListWorkflows 列出最近的工作流（按创建时间降序）。
@@ -1689,8 +2175,11 @@ func (m *Manager) ActiveGoalModeForSession(botID, sessionID string) *Workflow {
 		if sessionID != "" && wf.SessionID != sessionID {
 			continue
 		}
-		if wf.Status == WorkflowRunning && wf.GoalMode {
-			return wf
+		switch wf.Status {
+		case WorkflowAnalyzing, WorkflowRunning, WorkflowPaused, WorkflowAwaitingInput:
+			if wf.GoalMode {
+				return wf
+			}
 		}
 	}
 	return nil
@@ -1720,7 +2209,7 @@ func (m *Manager) DissociateSessionWorkflows(botID, sessionID string) (int, erro
 			continue
 		}
 		wf.SessionID = ""
-		if err := m.repo.Save(wf); err != nil {
+		if err := m.repo.SaveWithOptions(wf, SaveOptions{ExpectedRevision: wf.Revision}); err != nil {
 			m.logger.Warnw("failed to dissociate workflow from session",
 				"workflow_id", wf.ID, "session_id", sessionID, "error", err)
 			continue

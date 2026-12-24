@@ -111,6 +111,21 @@ type WireConfig struct {
 	// 若 bot 的 web 规则刻意收紧密感工具，其 workflow 子代理会随之受限——这符合预期
 	// （workflow 应遵守 bot 的工具策略，而非绕过）。
 	ToolChannel string
+
+	// SkillCatalog 可选回调：返回当前 bot 已启用技能的轻量摘要目录（供 Analyzer 按白名单为节点绑定技能）。
+	// 为 nil 时不向 Analyzer 暴露技能目录，保持向后兼容。
+	SkillCatalog func() []WorkflowSkillSummary
+
+	// SkillVerification 可选回调：按技能名列表返回非空的 ## Verification 检查段落
+	// （用于 Review 阶段注入到 user prompt 围栏块中，不污染静态 system prompt）。
+	SkillVerification func(names []string) map[string]string
+}
+
+// WorkflowSkillSummary 是向工作流 Analyzer 暴露的轻量技能摘要，解耦 workflow 与 skill 包。
+type WorkflowSkillSummary struct {
+	Name          string
+	Description   string
+	PlanningNotes string
 }
 
 // EngineConfig 是从 config.Store 解析出的引擎运行时配置。
@@ -150,6 +165,14 @@ type EngineConfig struct {
 	// LogFilePath is the application log file shown to the self-heal diagnosis.
 	// Empty means no log file is configured; the prompt must not invent a path.
 	LogFilePath string
+	// DisableWriteSerialization disables workspace write-lock serialization when true.
+	// Zero value (false) keeps write serialization enabled by default.
+	DisableWriteSerialization bool
+	// MaxTotalNodeAttempts caps cumulative execution attempts for a single node across
+	// resumes/recoveries. 0 uses the built-in default (12).
+	MaxTotalNodeAttempts int
+	// SkillCatalog returns enabled skill summaries for analyzer node-skill binding.
+	SkillCatalog func() []WorkflowSkillSummary
 }
 
 // Setup 创建并装配工作流引擎的所有组件。
@@ -192,6 +215,7 @@ func Setup(cfg WireConfig) (*Manager, *subagent.SubAgentManager) {
 	ec.InternalPolicy = cfg.InternalPolicy
 	ec.AnalyzerModel = cfg.Model
 	ec.BindLiveModel = cfg.BindLiveModel
+	ec.SkillCatalog = cfg.SkillCatalog
 	ec.LogFilePath = cfg.LogFilePath
 	if ec.LogFilePath == "" {
 		ec.LogFilePath = log.ActiveLogFile()
@@ -269,9 +293,15 @@ func Setup(cfg WireConfig) (*Manager, *subagent.SubAgentManager) {
 
 	// 4. 节点执行器
 	executor := NewExecutor(saMgr, tp, cfg.Logger)
+	if cfg.SkillVerification != nil {
+		executor.SetSkillVerification(cfg.SkillVerification)
+	}
 
 	// 5. 工作流管理器
 	manager := NewManager(repo, analyzer, executor, tp, ec, cfg.Logger, cfg.EventBus)
+	if cfg.ToolBotID != "" {
+		manager.SetBotID(cfg.ToolBotID)
+	}
 
 	return manager, saMgr
 }
@@ -332,8 +362,9 @@ func engineConfigFromWorkflowConfig(wc config.WorkflowConfig, modelDef *config.M
 		AnalyzerStuckTimeout: time.Duration(wc.AnalyzerStuckTimeoutMS) * time.Millisecond,
 		AnalyzerMaxDuration:  time.Duration(wc.AnalyzerMaxDurationMS) * time.Millisecond,
 		GoalMaxIterations:    wc.GoalMaxIterations,
-		ReviewTimeout:        time.Duration(wc.ReviewTimeoutMS) * time.Millisecond,
-		DefaultToolProfile:   wc.DefaultToolProfile,
+		ReviewTimeout:             time.Duration(wc.ReviewTimeoutMS) * time.Millisecond,
+		DefaultToolProfile:        wc.DefaultToolProfile,
+		DisableWriteSerialization: wc.DisableWriteSerialization,
 	}
 }
 

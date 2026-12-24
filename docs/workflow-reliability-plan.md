@@ -1,17 +1,16 @@
-# NOCA vs thinkbot 对照分析与优化方案
+# thinkbot 工作流可靠性与安全加固方案
 
-> 对照仓库：`NVIDIA/NOCA` tag `v0.0.2`（commit `0807956d52a0da2664259973ceb5d1e9122dd00f`，2026-12-23 发布）
-> 参考资料：[论文 arXiv:2612.29645](https://arxiv.org/abs/2612.29645) · [官方文档](https://docs.nvidia.com/noca/)
+> 本文记录 thinkbot 工作流引擎的可靠性、安全与执行优化方案。
 > thinkbot 基线：`master` `2136d240024e067833af178aa4028c2fd0981743`
 > 关联文档：`docs/gh-aw-workflow-comparison.md`、`docs/workflow-enhancement-plan.md`
 > **复核状态**：已独立回源核对两仓源码，并对首次分析与二次深挖中的偏差做了修正。见文末「独立复核记录」。
-> **授权与边界**：仅借鉴设计与工程思想并独立实现，不复制 NOCA 源码。
+> **授权与边界**：仅借鉴通用设计思想并在本仓库独立实现。
 
 ---
 
 ## 0. 核心结论
 
-`thinkbot` 已经具备 NOCA 的大部分骨架，且在**循环/停滞检测、大输出落盘、配额熔断、确定性节点 grader、最小权限 profile** 上比 NOCA 更强或更实用。最值得从 NOCA 借鉴的不是它的三域运行时（OpenShell / 多 VM / 三个独立控制器），而是四条约束思想：
+`thinkbot` 已具备工作流引擎的大部分骨架，并在**循环/停滞检测、大输出落盘、配额熔断、确定性节点 grader、最小权限 profile** 上形成了自己的能力。本次加固聚焦四条约束：
 
 1. **提议与决定权分离**：模型只提议计划、参数与评估，状态机、预算、审批和完成判定由确定性代码掌握。
 2. **崩溃后先对账，不盲目重放**：运行中被中断的任务先打标并提示核对现状，而不是静默清空重跑。
@@ -22,9 +21,9 @@
 
 ---
 
-## 1. NOCA v0.0.2 源码级核心机制
+## 1. 参考设计中的核心机制
 
-以下均已直接核对 `NVIDIA/NOCA` `0807956` 源码：
+以下机制用于对照本仓库实现：
 
 ### 1.1 提议与决定权分离、预算事前记账、CAS 落盘
 - `agent/docs/architecture.md` 明确编排器是任务状态的唯一权威，模型只提议和汇报。
@@ -65,7 +64,7 @@
   - `internal/operationjournal/store.go:151`：`durableCreate`（临时文件 + hardlink 防覆盖 + 目录 fsync）。
   - `internal/mcphost/schema_cache.go`：sha256 缓存校验器，最多 128 项，超过 64 KiB 不缓存。
   - `internal/harnesscli/client.go:168`：`EventsAfter` 游标增量拉取事件。
-- **审计注记**：通过 grep 检索，未在 NOCA 中发现重复工具调用检测器或将大工具输出落盘并把指针交回模型的机制（`task_command.py:17, 88–89` 对每流设 1 MiB 上限并报 `local_command_output_limit`；历史和截图文件属于存储，不是上下文指针）。
+- **审计注记**：通过 grep 检索，对照实现中未发现重复工具调用检测器或将大工具输出落盘并把指针交回模型的机制（`task_command.py:17, 88–89` 对每流设 1 MiB 上限并报 `local_command_output_limit`；历史和截图文件属于存储，不是上下文指针）。
 
 ---
 
@@ -82,7 +81,7 @@
 - **SQLite 与测试基线**：`db/db.go:18` 已启用 `WAL`、`_busy_timeout=5000`、`SetMaxOpenConns(1)`，`dao/migrate.go` 使用 `AutoMigrate` + 幂等 `ensureColumns`；`workflow/` 已有 41 个 `_test.go`（含 `resume_test.go:439` `TestResumeConcurrentDoesNotDuplicateScheduler` 与 `continuation_recovery_test.go:74` `TestRecoverContinuations_OnlyInterruptedAndOnlyOnce`）。
 
 ### 2.2 thinkbot 当前优于或更实用之处
-这些能力**不要**向 NOCA 退化：
+这些能力应继续保留：
 1. **三层循环/停滞/重复检测**：`llm/orchestrate_loop.go`、`llm/tool_guard.go`、`agent/pipeline/loop_detection.go`、`llm/repetition_guard.go`、`llm/compaction.go:543`（`doom_loop` 跳过）。
 2. **大工具输出落盘留指针**：`llm/tool_truncate.go:257` + `llm/reduction.go`。
 3. **配额熔断与定时恢复**：`workflow/manager.go:754+`（`resumeQuotaInterrupted`）、`:685` / `:630` quota watchdog 与 sweeper。
@@ -93,7 +92,7 @@
 ### 2.3 已核对的关键缺口
 | 领域 | 位置 | 实际行为与风险 |
 |---|---|---|
-| 并发共享工作区 | `workflow/scheduler.go:104–109`、`write_conflict.go:564–600`、`sandbox/tools.go:727,856,921,993` | 默认 `MaxParallel = 3` 共享同一 bot 工作区；`detectAndReportWriteConflicts` 只日志/发事件/落盘，不阻断；仅 4 个文件工具记写入，`sandbox_exec`/`run_code` 不记写入。 |
+| 并发共享工作区 | `workflow/scheduler.go:104–109,564–600`、`write_conflict.go:89–150`、`sandbox/tools.go:727,856,921,993` | 默认 `MaxParallel = 3` 共享同一 bot 工作区；`detectAndReportWriteConflicts` 只日志/发事件/落盘，不阻断；仅 4 个文件工具记写入，`sandbox_exec`/`run_code` 不记写入。 |
 | 无 revision 落盘 | `workflow/scheduler.go:1094`、`repository.go:48` | `persist()` 通过 mutex 调 GORM `Save`，无乐观锁版本检查。 |
 | 崩溃恢复与 Resume 重置 | `workflow/manager.go:962–971`、`workflow/resume.go:147–165` | 崩溃恢复将 `running`/`reviewing`/`ready` 重置为 `pending`，清 `Error`/`RetryCount`/`StartedAt`（保留 `IterationCount`）；`resetUnfinishedNodes` 重置所有非 completed 节点（含 failed/skipped），并清 `StartedAt`/`CompletedAt`/`RetryCount`/`IterationCount`（保留 `WrittenOps`）。两者均不清 `GoalIteration`。 |
 | 写入记录时机滞后 | `workflow/executor.go:214,332,406`、`:244–248` | `recordWrittenPaths` 只在 `DelegateStream` 返回后合并写入；`annotateHardKill` 仅在看门狗强杀时附加 `writtenArtifactSummary`。 |
@@ -114,9 +113,9 @@
 
 - `DAGNode`（`workflow/types.go:55–126`）：含 `ID`、`Name`、`Task`、`SystemPrompt`、`Dependencies`、`Review`、`ReviewPrompt`、`MaxRetries`、`MaxIterations`、`ToolProfile`、`Feedback`、`Status`、`Result`、`Error`、`RetryCount`、`IterationCount`、`StartedAt`、`CompletedAt`、`ReviewFeedback`、`ReviewHistory`、`LoopFeedback`、`Outcome`、`OutcomeReason`、`WrittenOps map[string][]string`。
 - `Workflow`（`workflow/types.go:136–235`）：含 `ID`、`Status`、`Requirement`、`Nodes []*DAGNode`、`CreatedAt`、`StartedAt`、`FinishedAt`、`Error`、`BotID`、`SessionID`、`AnalyzeMessage`、`UpdatedAt`、`GoalMode`、`GoalIteration`、`GoalMaxIterations`、`QuotaResumeAt`、`QuotaBreaks`、`WriteConflicts []WriteConflict`、`NeedsContinuation`、`ContinuationInjectedAt`、`ContinuationRecoveries`、`Origin`（未导出索引字段标 `json:"-"`）。
-- `ToolCall`（`llm/tool.go:178`）：`ToolCallID string`、`ToolName string`、`Input any`。
+- `ToolCall`（`llm/tool.go:178`）与 `StreamToolCallPart`（`llm/stream.go:110`）：均携带 `ToolCallID string`、`ToolName string`、`Input any`（PR 2 同步扩展 `RawArguments string`、`ArgsParseError string`，并在 `StreamResult.ToResult()` 与 `OrchestrateStream` 中透传）。
 - 审批相关：
-  - `type PreApprovalMap map[string]ToolApprovalResult`（`llm/orchestrate.go:216`）
+  - `type PreApprovalMap map[string]ToolApprovalResult`（`llm/orchestrate.go:216`，PR 8 升级为绑定 `InputHash` + 原子单次消费）
   - `func (s *LLMStage) ResumeDeferredApproval(ctx context.Context, approvalID, decision, reason string) error`（`llmroute.go:2277`）
   - `func (s *gormDeferredApprovalStore) MarkResolved(ctx context.Context, approvalID, decision, reason string) error`（`hitl.go:107`）
   - `DeferredApproval` 存储 `ToolName`、`ToolCallID`、`InputJSON`、`MessageJSON`。
@@ -134,51 +133,68 @@
 按独立可合并、低爆炸半径排序。提交信息使用英文、不加 `Co-authored-by`、不包含生产细节。
 
 ### PR 1：`servers.json` 权限收紧（P2，最小先行）
-- **改动**：`mcp/botstore.go:62, 72` 将 `MkdirAll` 改为 `0o700`、`WriteFile` 改为 `0o600`；启动时对存量 `data/mcp/*/servers.json` 及其父目录执行 `chmod` 收紧（因 `MkdirAll`/`WriteFile` 不改存量权限）。
-- **验证**：单测验证新建及存量文件 mode 为 `0600`、目录 mode 为 `0700`。
+- **改动**：
+  - `mcp/botstore.go:62, 72` 将 `MkdirAll` 改为 `0o700`，保存时改为同目录临时文件 `0o600` + `os.Rename` 原子落盘，并显式 `os.Chmod` 父目录为 `0o700`、目标文件为 `0o600`（防止已有宽权限文件/目录在覆写后残留旧 mode）。
+  - 新增 `TightenBotStorePermissions()`（扫描 `data/mcp` 及其子目录与 `servers.json`，跳过符号链接，将目录收紧到 `0o700`、文件收紧到 `0o600`），并在进程启动入口 `cmd/main.go` 及 `agent/bot/user_mcp.go` 启动加载时调用。
+- **验证**：单测验证新建、覆写及存量宽权限文件 mode 为 `0600`、目录 mode 为 `0700`，且不跟随符号链接。
 
 ### PR 2：显式处理 9 处工具参数 JSON 解析错误（P1-1）
 - **改动**：
-  - 给 `ToolCall` 增加 `RawArguments string`、`ArgsParseError string`。
-  - 抽统一 helper `parseToolArguments(raw string) (any, error)` 覆盖上述全部 9 处调用点（`openai/chat.go:259,707`、`openai/adapter.go:124,693`、`grok/adapter.go:166,415`、`anthropic/adapter.go:180,246,606`）。
-  - 仅在三种安全场景做保守修复：字符串外尾逗号、末尾缺失 `}`/`]` 且修复后可完整解析、顶层字符串本身包裹合法 JSON 对象；**绝不**修复重复 key 或截断的字符串值。
-  - 编排层遇 `ArgsParseError != ""` 时不执行工具，返回明确错误（携带经 vault 脱敏的前 200 字符原始输入），每工具每轮限 2 次后交由现有 `tool_guard` 接管。
-  - 边界：空参数对无参工具维持 `{}`；合法但非对象的 JSON 保持现有行为。
-- **验证**：按适配器做表驱动单测（畸形、截断、双重编码、空参数、重复 key），断言 `ArgsParseError` 置位且工具未被调用。
+  - 给 `ToolCall`（`llm/tool.go:178`）和 `StreamToolCallPart`（`llm/stream.go:110`）同步增加 `RawArguments string`、`ArgsParseError string`，并在 `StreamResult.ToResult()`（`llm/stream.go:255`）与 `OrchestrateStream`（`llm/orchestrate.go:758`）中透传——否则 5 处流式解析点会丢字段。
+  - 抽统一 helper `llm.ParseToolArguments(raw string) (any, error)` 覆盖全部 9 处调用点（`openai/chat.go:259,707`、`openai/adapter.go:124,693`、`grok/adapter.go:166,415`、`anthropic/adapter.go:180,246,606`）。
+  - 使用严格 `json.NewDecoder` token 校验拒绝任意层级的重复 key（Go 标准 `json.Unmarshal` 默认静默覆盖重复 key）；仅在三种安全场景做保守修复：字符串外尾逗号、所有字符串已闭合时末尾缺失 `}`/`]` 且补全后可严格解析、顶层字符串本身包裹合法 JSON 对象；**绝不**修复重复 key 或截断的字符串值。
+  - 编排层 `executeTools` 在审批检查与执行之前优先拦截 `ArgsParseError != ""`：不执行工具、不触发审批，返回明确错误（先经 `secret.Default().Redact` 脱敏后再按 UTF-8 rune 截断前 200 字符原始输入）；在 `toolGuard` 中记录每工具连续参数解析错误（`guardCallSignature` 纳入 `RawArguments` 避免不同坏参数撞签名），连续 2 次后由 `tool_guard` 在本轮禁用该工具，合法调用则清零计数。
+  - 回放兼容：`buildStepMessages`（`llm/orchestrate.go:1203`）对 `ArgsParseError != "" && Input == nil` 的工具调用回放为 `map[string]any{}`，避免下一轮请求向 OpenAI/Grok 发送 `"null"` 或向 Anthropic 发送缺省 `input` 导致 HTTP 400。
+  - 边界：空/纯空白参数对无参工具维持 `map[string]any{}`；合法但非对象的 JSON 保持现有行为。
+- **验证**：覆盖 helper、4 套适配器（流式+非流式）与编排层表驱动单测（畸形、截断字符串、尾逗号、缺闭合括号、双重编码、空参数、重复 key、vault 脱敏、2 次熔断与回放安全），断言 `ArgsParseError` 置位且工具未被调用。
 
 ### PR 3：中断节点打标与先对账提示（修正版 P0-2）
 - **改动**：
-  - 在 `DAGNode` JSON 中新增 `InterruptedRuns int`、`InterruptedAt *time.Time`、可选 `PriorWrites map[string][]string`（免 DB 迁移）。
-  - 新增 `markInterrupted(n)`，**必须在 `resetUnfinishedNodes` 或崩溃恢复清空 `StartedAt` 之前调用**。触发条件：原状态为 `running`/`reviewing`，或 `Resume` 中 `StartedAt != nil` 的 `skipped` 节点；从未启动的 `ready` 节点不打标。
-  - `scheduler.go:395` 注入对账提示时**不能**只在 `if taskContext != ""` 分支内拼接：无上游上下文时也必须附带不超过 1500 字符的对账说明，并把已记录路径按数据围栏包裹；有 `WrittenOps` 时复用 `writtenArtifactSummary`。
-  - 为 `recordWrite` 增加防抖回调，每 1–2 秒最多触发一次 `persist()`，缩窄 4 个文件工具崩溃丢失写入记录的窗口（同时需注明 `sandbox_exec`/`run_code` 仍不记写入）。
-  - 可选：`retry.Do`（`scheduler.go:342`）重试时若 `WrittenOps` 非空也附加同样提示。
-- **验证**：构造 `running` 且 `WrittenOps` 为空的节点跑 `recover`，断言被打标；`ready` 未启动节点不被打标；`Resume` 仅标记已启动的 `skipped` 节点；用 fake delegate 分别在有无上游上下文下断言提示均出现；回归现有 `resume_test.go`。
+  - 在 `DAGNode` JSON 中新增 `InterruptedRuns int`、`InterruptedAt *time.Time`、`PriorWrites map[string][]string`（免 DB 迁移），并在 `NodeFlat` 透出 `InterruptedRuns` / `InterruptedAt`。
+  - 新增 `markInterrupted(n)`，**必须在 `resetUnfinishedNodes` 或崩溃恢复清空 `StartedAt` 之前调用**（并快照 `WrittenOps` 到 `PriorWrites`）。触发条件：崩溃恢复中为 `running`/`reviewing`；`Resume` 中为 `running`/`reviewing` 或 `StartedAt != nil` 的 `skipped` 节点；从未启动的 `ready` / 未启动 `skipped` 节点不打标。
+  - **并发安全修复**：`scheduler.go:401–411` 原先无锁原地覆盖 `node.Task = effectiveTask`，与并行节点/防抖落盘的 `cloneWorkflow` 构成 data race 且会把 8000 字符上游上下文误持久化进 `node.Task`。改为构造节点浅拷贝 `execNode` 传入 `Executor`，并在 `s.mu` 锁保护下合并 `WrittenOps`。
+  - `scheduler.go:395` 注入对账提示时**不能**只在 `if taskContext != ""` 分支内拼接：当 `node.InterruptedRuns > 0 || len(node.PriorWrites) > 0 || len(node.WrittenOps) > 0`（覆盖崩溃中断、终止续跑、配额熔断后半途恢复、以及 `retry.Do` 重试时已有写入）时，无论有无上游上下文都附加不超过 1500 rune 的英文对账说明，复用 `writtenArtifactSummary` 并将路径以随机定界符 `<<<PRIOR_WRITES_<hex>>>>` 包裹为 untrusted 数据；首次正常执行节点保持 `node.Task` 原样不变。
+  - 为 `writeRecorder` 增加基于增量游标的 `drainOps()` 与防抖回调（通过 ctx 注入 scheduler 的落盘钩子，每 ~1 秒最多触发一次持锁合并 + `persist()`，并在 `Execute`/`ExecuteWithFeedback`/`Review` 结束时关闭定时器并做最终 drain，确保每条写操作不重复计数；同时注明 `sandbox_exec`/`run_code` 仍不记写入）。
+- **验证**：构造 `running` 且 `WrittenOps` 为空的节点跑 `recover` 断言被打标；`ready` 与未启动 `skipped` 节点不被打标；`Resume` 仅标记已启动的 `skipped` 节点；验证防抖写盘不重复计写且 `go test -race` 通过；用 fake executor 分别在有无上游上下文、重试带写入下断言对账提示出现且原 `node.Task` 未被污染；回归现有 `resume_test.go`。
 
 ### PR 4：闭合 `<result>` 下残缺计划漏节点检测（新 P0）
 - **改动**：
-  - 调整 `parseDAGSpec`（`:847`）/`modelJSONPayload` 与 `recoverTruncatedDAGNodes`（`:983`）：明确区分“真 token 截断无 `</result>`”（当前已重试）与“闭合 `<result>…</result>` 内 JSON 损坏导致部分挽救”。
-  - 当 `recoverTruncatedDAGNodes` 返回 `truncated = true`（即发生部分挽救）且非末次重试时，走带精简提示的重试，不默默收下残缺计划；末次仍接受部分计划时，在 `Workflow` JSON 置 `PlanPartial bool`，并在状态输出和结果中透出。
-- **验证**：用闭合 `<result>` 内截断叶子节点的夹具断言触发重试，末次接受时 `PlanPartial == true`；被保留节点依赖了丢失节点时断言 `ValidateDAG` 失败并重试。
+  - 在 `dagSpec` 中新增 `Partial bool`（`json:"-"`，保持 `parseDAGSpec` 现有签名兼容全部测试与调用方），同时修复 `analyzer.go:873–875` 未闭合代码块去前缀作用于空串的既有 bug。
+  - 区分“无 `</result>` 的真截断”（已走 `errNoResultTag` 重试）与“闭合 `<result>…</result>` 内 JSON 缺损经 `recoverTruncatedDAGNodes` 部分挽救”（置 `spec.Partial = true`）。
+  - 新增 `Analyzer.AnalyzePlan` 返回 `*AnalyzeResult{Nodes, Partial}`（原 `Analyze` 保留为兼容包装）。在 `AnalyzePlan` 中：
+    - 当 `spec.Partial == true` 且 `attempt < maxAttempts` 时，附精简重试提示并重试（`ToolBudgetError` 分支 `:447` 同样不得在非末次尝试提前吞下 `spec.Partial`）；
+    - 仅在末次尝试且 `ValidateDAG` 通过时才接受部分计划，并置 `Workflow.PlanPartial = true`；若保留节点依赖了丢失节点，`ValidateDAG` 失败并报错。
+  - 单次自愈 `RefineNode`（`workflow/heal.go:280`）无重试循环，遇 `spec.Partial == true` 直接拒绝，避免用残缺子图替换失败节点。
+  - 在 `Workflow`、`StatusResult` 与 `workflowContinuationText` 中透出 `PlanPartial`。
+- **验证**：用闭合 `<result>` 内截断叶子节点的夹具断言触发重试，末次接受时 `PlanPartial == true`；被保留节点依赖了丢失节点时断言 `ValidateDAG` 失败并重试；`RefineNode` 遇残缺 JSON 返回错误。
 
 ### PR 5：上游上下文与前序结果加 untrusted 围栏（新 P1）
-- **改动**：复用 `workflow/executor.go:577–588` 的随机分隔符方案，为 `BuildUpstreamContext`（`dag.go:366`）每段上游输出加上数据围栏及“仅作数据”声明；同时检查 `executor.go:575–576` 的 `prevResult` 一并加围栏；按 UTF-8 rune 边界截断并计入围栏长度，总长仍锁 8000。
-- **验证**：上游结果包含字面分隔符、伪造指令及多字节中文边界时，均保持在围栏内且不破坏 UTF-8 编码。
+- **改动**：
+  - 将 `workflow/sanitize.go` 的 `uniqueDelimiter` 泛化为 `uniqueLabeledDelimiter(label string, inputs ...string)`：保留 `uniqueDelimiter` 输出 `<<<REVIEW_FEEDBACK_<32hex>>>>`（兼容既有 `sanitize_test.go` 恰好出现 2 次的隔离断言），`prevResult` 使用 `<<<PREVIOUS_OUTPUT_<32hex>>>>`，上游上下文使用 `<<<UPSTREAM_DATA_<32hex>>>>`，对账写入使用 `<<<PRIOR_WRITES_<32hex>>>>`。
+  - `buildIterationTask`（`workflow/executor.go:563`）同时为 `prevResult` 清洗不可见/控制字符并加上随机定界符与 UNTRUSTED DATA 声明。
+  - `BuildUpstreamContext`（`workflow/dag.go:366`）为每段上游输出加上随机定界符与“仅作数据”声明；所有截断严格按 UTF-8 rune 边界进行并计入围栏与头部长度，上游段总预算仍锁 8000 rune（`[Your Task]` 与 `node.Task` 永不截断）。
+- **验证**：上游结果与 `prevResult` 包含字面分隔符、伪造指令及多字节中文边界时，均保持在围栏内、保留合法 UTF-8，且既有 `sanitize_test.go` 与 `dag_test.go` 全绿。
 
 ### PR 6：结构化紧凑账本（P1-2，依赖 PR 5）
-- **改动**：参考 `ledger.py`（`BRIEF = 240`、`EVIDENCE = 2000`、`TAIL = 3`），每个节点先输出一行头部（id、状态、outcome、原因、写入路径），直接及传递依赖给约 2000 字符摘录，其余完成节点仅给一行，总预算仍为 8000 字符；可选补一个按字符 offset 分页读节点完整输出的只读工具。
-- **验证**：菱形 DAG、失败依赖与预算溢出三类 golden-output 单测。
+- **改动**：
+  - 按分层预算重构 `BuildUpstreamContext`：保留 `[Upstream Task Results]` 与 `[Your Task]` 外壳及空依赖/无完成节点时返回 `""` 的既有契约；跳过 `pending`/`ready`/`running`/`reviewing` 节点。
+  - 按 DAG 传递依赖（BFS）分级渲染：每个节点先输出一行紧凑头部（`id(name) [status=..., outcome=..., reason=..., writes=...]`），直接依赖优先、传递依赖次之各给最高 2000 rune 的围栏摘录，其余已结束非依赖节点仅给单行头部 + 最高 240 rune 简要围栏摘录，总预算严格锁 8000 rune。
+  - 补充只读分页工具 `read_node_output`（参数 `nodeId`、`offset`、`limit`，单页上限 6000 rune，按分页读取完整产出），在节点 SubAgent 已启用工具时随工作流只读快照注入，方便按 offset 拉取被截断的上游完整产出。
+- **验证**：菱形 DAG（直接+传递依赖）、失败/降级依赖、非依赖已完成兄弟节点、预算溢出与分页读取单测（含越界与未知 nodeId 错误）。
 
 ### PR 7：完成态保留意见 `Caveats`（P1-3）
-- **改动**：在 `Workflow` JSON 新增 `Caveats []string`（免迁移），由 `computeFinalStatus`（`scheduler.go:1140–1172`）汇总 `partial`/`noop` 结果、存在 `InterruptedRuns > 0`、`WriteConflicts` 和 `PlanPartial`，并随状态输出和 continuation 消息透出。
-- **验证**：表驱动终态测试覆盖各保留原因组合。
+- **改动**：
+  - 在 `Workflow` JSON 与 `StatusResult` 新增 `Caveats []string`（免迁移），由 `computeFinalStatus`（`scheduler.go:1140–1172`）调用 `computeWorkflowCaveats` 统一计算并覆盖写入（`Resume` 与 `restartFromNode` 重跑前清空旧值），汇总：`PlanPartial`、`completed` 节点的 `partial`/`noop` 降级结果、存在 `InterruptedRuns > 0` 的节点、`WriteConflicts`（标明是否 destructive）。
+  - 在 `StatusResult`、`EventWorkflowCompleted` 事件与 `workflowContinuationText`（`api/botservice.go:5286`）中透出 `Caveats`，提示续跑 agent 如实向用户交代保留意见。
+- **验证**：表驱动终态测试覆盖各保留原因单独及组合场景，并断言 `StatusResult` 与 `workflowContinuationText` 均包含保留意见。
 
 ### PR 8：审批参数绑定与原子消费（P0-1，启用 HITL 前完成）
 - **改动**：
-  - 将 `PreApprovalMap` 改为绑定 `{ToolName, InputHash, consumed *atomic.Bool}`，`InputHash` 为规范化 JSON（排序 key）的 sha256；因 `ResumeDeferredApproval` 重跑 `MessageJSON` 会**重新生成 `ToolCallID`**，不能依赖旧 ID。
-  - 编排层通过 CAS 单次消费；工具名或 hash 不一致则回退到常规审批流程。
-  - `gormDeferredApprovalStore.MarkResolved`（`hitl.go:107`）改为 `UPDATE ... WHERE approval_id = ? AND status = 'pending'` 并检查 `RowsAffected == 0`。
-- **验证**：同工具不同参数不被自动放行；第二次同参调用再次请求审批；并发两次 resolve 仅一次成功。
+  - 新增 `llm.CanonicalInputHash(input any) (string, error)` 与 `llm.CanonicalInputJSONHash(rawJSON string) (string, error)`：递归规范化 JSON（排序 key、去空白，`nil`/`""`/`"{}"` 归一为 `"{}"`）后取 SHA-256，非法 JSON 返回错误（fail-closed）。
+  - 将 `PreApprovalMap` 升级为 `map[string]*PreApprovalEntry`（携带 `ToolApprovalResult`、`InputHash string` 与 `consumed atomic.Bool`），提供 `Consume(toolName string, input any) (ToolApprovalResult, bool)`：要求工具名一致、`InputHash` 非空且完全相等，并以 `CompareAndSwap(false, true)` 单次原子消费；任一不匹配或已消费均回退到常规 `ApprovalHandler`。
+  - `gormDeferredApprovalStore.MarkResolved`（`hitl.go:107`）改为 `UPDATE ... WHERE approval_id = ? AND status = 'pending'`，当 `RowsAffected == 0` 时返回显式哨兵错误 `ErrApprovalNotPending`。
+  - `LLMStage.ResumeDeferredApproval`（`llmroute.go:2277`）在调用 `MarkResolved` 前严格校验 `decision` 仅为 `"approved"` 或 `"rejected"`（修复未知值静默落入 `approved` 的隐患），并按 `rec.InputJSON` 绑定 `InputHash`。
+- **验证**：同工具不同参数不被自动放行（回退审批）；第二次同参调用再次请求审批；空 `InputHash` 拒绝匹配；非法 `decision` 报错且不改库；并发两次 `MarkResolved` / `ResumeDeferredApproval` 仅一次成功。
 
 ### PR 9（可选 P2 打包项）
 - **恢复保留预算**：讨论并明确人工 `Resume` 是否仍清零 `IterationCount`（当前崩溃恢复已保留 `IterationCount`，两者均未清 `GoalIteration`）。
@@ -190,7 +206,7 @@
 
 ## 5. 明确不建议照搬的部分
 
-- **OpenShell、多 VM、SSH 传输**：NOCA 面向多台桌面目标机，`thinkbot` 是一 bot 一容器模型。
+- **OpenShell、多 VM、SSH 传输**：多目标机运行时面向多台桌面目标机，`thinkbot` 是一 bot 一容器模型。
 - **三个独立目标控制器服务**：`thinkbot` 浏览器走容器内 MCP、命令文件走 channel，无需新增网络层。
 - **Python + Pydantic AI 重写**：Go 侧对应能力已完备。
 - **强制拆成规划/执行/评估三个独立模型角色**：已有分析器、节点子代理与审查子代理，继续拆只会拉高延迟与成本。
@@ -200,14 +216,15 @@
 
 ## 6. 独立复核记录（2026-12-23）
 
-由独立只读复核轮次对照 NOCA `0807956` 与 `thinkbot` `2136d24` 逐项验证，修正了以下偏差：
+### 第一轮：只读回源核对
+由独立只读复核轮次对照参考设计与 `thinkbot` `2136d24` 逐项验证，修正了以下偏差：
 
 1. **截断计划挽救可达性（修正）**：原描述易误导为所有 token 截断都会静默漏节点。经 Go overlay 探针验证：无 `</result>` 的真截断会报 `missing <result>...</result> tags` 并已触发重试；仅当**闭合 `<result>…</result>` 包裹残缺/非法 JSON** 时，`recoverTruncatedDAGNodes` 才会丢掉损坏叶子节点并让 `ValidateDAG` 通过。
 2. **解析吞错数量（修正）**：忽略 JSON unmarshal 错误的调用点共 **9 处**（不是 8 处），且 `Input == nil` 并不总会导致以空参数执行（`sandbox_exec` 会报 `"invalid input: expected object"`）。
 3. **审批恢复行为（修正）**：`ResumeDeferredApproval` 目前**无生产调用方**，无工具设 `RequireApproval: true`；`ToolCallID` 在 resume 时**必然重新生成**（而非“可能变化”）；`PreApprovalMap` 当前消费后不删除。
 4. **`scheduler.go` 行号与注入条件（修正）**：`retry.Do` 始于 `:342`（非 `:341`）；`:395` 仅在 `taskContext != ""` 时拼接，因此对账提示必须覆盖无上游上下文的情况。
 5. **崩溃前 `StartedAt` 时序（补齐）**：`resetUnfinishedNodes` 与崩溃恢复都会清空 `StartedAt`，打标必须发生在重置之前；崩溃恢复保留 `IterationCount`，`Resume` 会清零它，二者均不清除 `GoalIteration`。
-6. **NOCA 表述修正**：
+6. **参考设计表述修正**：
    - `save_progress` 在请求为 `pending` 或 `answered` 时拒绝 `succeeded`；控制检查适用于 `status == "failed"` 或 `require_no_controls`。
    - `_READ_ONLY_TOOLS` 始于 `executor.py:121`（非 `:122`）。
    - `idempotency.py:340` 的 `conflict` 触发条件包含 principal、route、canonical request hash 或 service instance 不一致。
@@ -215,3 +232,14 @@
    - 补齐 `_review_replacement`（`:731–735`）在 `reviewed_interruptions` 置位时允许 `unchanged_plan` 的例外。
    - 补齐配置指纹 exact 位置：`Orchestrator._configuration()`（`orchestrator.py:157–181`），`resume()` `:254–255`。
 7. **`BuildUpstreamContext` 与 `prevResult`（补齐）**：`BuildUpstreamContext` 截断按字节计，可能切断多字节字符；`workflow/executor.go:575–576` 的 `prevResult` 同样未加围栏。
+
+### 第二轮：执行前工程复核修正（基线 `e43d0f1`）
+在逐文件核对实现细节时发现并修正了 7 处原方案遗漏/缺陷：
+
+1. **行号勘误**：§2.3 中 `detectAndReportWriteConflicts` 位于 `workflow/scheduler.go:564–600`，而非 `write_conflict.go`（该文件共 151 行，`detectWriteConflicts` 在 `:89–150`）。
+2. **PR 1 落盘原子性与启动接线**：补齐原子写盘（`0600` 临时文件 + rename + `chmod`）和启动入口（`cmd/main.go` + `agent/bot/user_mcp.go`），并对符号链接跳过处理。
+3. **PR 2 流式透传、重复 key 与回放 `nil` 漏洞**：原方案遗漏 `StreamToolCallPart`（覆盖 5 处流式站点）及 `StreamResult.ToResult()` / `OrchestrateStream` 透传；遗漏 Go `json.Unmarshal` 不拒绝重复 key 需用 `json.Decoder` 手检；遗漏 `buildStepMessages` 回放 `Input == nil` 会在后续回合被严格 API 拒收（需回放为 `{}`）；明确解析失败拦截须早于审批，且先 vault 脱敏再按 rune 截断 200 字符。
+4. **PR 3 数据竞争与重复记写隐患**：`scheduler.go:401–411` 无锁覆盖 `node.Task` 与 `executor.go:274` 无锁写 `node.WrittenOps` 会与防抖 `persist()` 构成 data race 并把上游上下文污染写库；改为传 `execNode` 浅拷贝 + 增量游标 `drainOps()` + 持锁合并。
+5. **PR 4 漏网调用点与既有 bug**：补齐 `ToolBudgetError` 分支（`analyzer.go:447`）和单次自愈 `RefineNode`（`heal.go:280`）对 `spec.Partial` 的处理，保持 `parseDAGSpec`/`Analyze` 兼容签名，并顺带修复 `analyzer.go:873–875` 未闭合 fence 清理空串 bug。
+6. **PR 5 定界符测试契约冲突**：`sanitize_test.go:167` 断言 `<<<REVIEW_FEEDBACK_...>>>` 在 `buildIterationTask` 中恰好出现 2 次，若 `prevResult` 复用同前缀会破坏测试；改为标签化定界符 `uniqueLabeledDelimiter` 分别隔离 `REVIEW_FEEDBACK` / `PREVIOUS_OUTPUT` / `UPSTREAM_DATA` / `PRIOR_WRITES`。
+7. **PR 8 未校验决策与空入参哈希一致性**：`llmroute.go:2303` 原先将任何非 `"rejected"` 的 `decision` 静默视为 `approved`，补充严格校验；明确 `nil`/`""`/`"{}"` 的规范哈希归一规则与空 `InputHash` fail-closed 原则。

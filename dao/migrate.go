@@ -38,6 +38,9 @@ func Migrate(database *gorm.DB) error {
 		&NotifyEvent{},
 		&MemoryCompactState{},
 		&MemoryDigestState{},
+		&WorkflowEventModel{},
+		&InteractionQuestionModel{},
+		&DeferredApproval{},
 	); err != nil {
 		return err
 	}
@@ -166,12 +169,42 @@ var memoryIndexSpecs = []indexSpec{
 	},
 }
 
+// workflowEventIndexSpecs 工作流持久化事件游标查询需要的联合索引。
+var workflowEventIndexSpecs = []indexSpec{
+	{
+		name: "idx_workflow_events_wf_seq",
+		ddl:  `CREATE INDEX IF NOT EXISTS idx_workflow_events_wf_seq ON workflow_events (workflow_id, seq)`,
+	},
+}
+
+// interactionIndexSpecs 交互提问表恢复与过期扫描需要的联合索引。
+var interactionIndexSpecs = []indexSpec{
+	{
+		name: "idx_interaction_questions_status_expires",
+		ddl:  `CREATE INDEX IF NOT EXISTS idx_interaction_questions_status_expires ON interaction_questions (status, expires_at)`,
+	},
+}
+
+// hitlIndexSpecs HITL 延迟审批列表查询需要的联合索引。
+var hitlIndexSpecs = []indexSpec{
+	{
+		name: "idx_deferred_approvals_bot_status",
+		ddl:  `CREATE INDEX IF NOT EXISTS idx_deferred_approvals_bot_status ON deferred_approvals (bot_id, status, created_at)`,
+	},
+}
+
 // ensureIndexes 幂等地补齐索引。
 //
 // 与 ensureColumns 分离：DDL 依赖的列必须先由 ensureColumns 建好，
 // 且 GORM AutoMigrate 既不认识 partial index、也不会给存量表补索引。
 func ensureIndexes(db *gorm.DB) error {
-	for _, s := range append(append([]indexSpec(nil), sessionIndexSpecs...), memoryIndexSpecs...) {
+	all := make([]indexSpec, 0, len(sessionIndexSpecs)+len(memoryIndexSpecs)+len(workflowEventIndexSpecs)+len(interactionIndexSpecs)+len(hitlIndexSpecs))
+	all = append(all, sessionIndexSpecs...)
+	all = append(all, memoryIndexSpecs...)
+	all = append(all, workflowEventIndexSpecs...)
+	all = append(all, interactionIndexSpecs...)
+	all = append(all, hitlIndexSpecs...)
+	for _, s := range all {
 		if err := db.Exec(s.ddl).Error; err != nil {
 			return fmt.Errorf("create index %s: %w", s.name, err)
 		}

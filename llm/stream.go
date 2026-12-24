@@ -108,9 +108,11 @@ func (p *ToolInputEndPart) Type() StreamPartType { return StreamPartTypeToolInpu
 // --- Tool call stream part (complete) ---
 
 type StreamToolCallPart struct {
-	ToolCallID string
-	ToolName   string
-	Input      any
+	ToolCallID     string
+	ToolName       string
+	Input          any
+	RawArguments   string
+	ArgsParseError string
 }
 
 func (p *StreamToolCallPart) Type() StreamPartType { return StreamPartTypeToolCall }
@@ -254,9 +256,11 @@ func (sr *StreamResult) ToResult() (*GenerateResult, error) {
 			reasoning += p.Text
 		case *StreamToolCallPart:
 			result.ToolCalls = append(result.ToolCalls, ToolCall{
-				ToolCallID: p.ToolCallID,
-				ToolName:   p.ToolName,
-				Input:      p.Input,
+				ToolCallID:     p.ToolCallID,
+				ToolName:       p.ToolName,
+				Input:          p.Input,
+				RawArguments:   p.RawArguments,
+				ArgsParseError: p.ArgsParseError,
 			})
 		case *StreamToolResultPart:
 			result.ToolResults = append(result.ToolResults, ToolResult{

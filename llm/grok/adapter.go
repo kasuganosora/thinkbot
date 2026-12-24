@@ -161,15 +161,14 @@ func (c *Client) DoStream(ctx context.Context, params llm.GenerateParams) (*llm.
 		// Flush pending tool calls
 		for _, stc := range pendingToolCalls {
 			if !stc.finished {
-				var input any
-				if stc.args != "" {
-					_ = json.Unmarshal([]byte(stc.args), &input)
-				}
+				input, rawArgs, parseErr := llm.ParseToolCallArgs(stc.args)
 				send(&llm.ToolInputEndPart{ID: stc.id})
 				send(&llm.StreamToolCallPart{
-					ToolCallID: stc.id,
-					ToolName:   stc.name,
-					Input:      input,
+					ToolCallID:     stc.id,
+					ToolName:       stc.name,
+					Input:          input,
+					RawArguments:   rawArgs,
+					ArgsParseError: parseErr,
 				})
 				stc.finished = true
 			}
@@ -410,14 +409,13 @@ func grokResponseToResult(resp *ChatCompletionResponse) *llm.GenerateResult {
 		result.RawFinishReason = string(choice.FinishReason)
 
 		for _, tc := range choice.Message.ToolCalls {
-			var input any
-			if tc.Function.Arguments != "" {
-				_ = json.Unmarshal([]byte(tc.Function.Arguments), &input)
-			}
+			input, rawArgs, parseErr := llm.ParseToolCallArgs(tc.Function.Arguments)
 			result.ToolCalls = append(result.ToolCalls, llm.ToolCall{
-				ToolCallID: tc.ID,
-				ToolName:   tc.Function.Name,
-				Input:      input,
+				ToolCallID:     tc.ID,
+				ToolName:       tc.Function.Name,
+				Input:          input,
+				RawArguments:   rawArgs,
+				ArgsParseError: parseErr,
 			})
 		}
 	}

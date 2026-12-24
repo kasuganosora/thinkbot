@@ -205,15 +205,11 @@ func (e *ToolApprovalDeferredError) Is(target error) bool {
 
 // --- HITL 预批准（续跑注入） ---------------------------------------------------
 //
-// ResumeDeferredApproval 在续跑时把人类决策按「工具名」注入 context，使编排层在
-// 重新执行被 defer 的工具时直接采用该决策，而不再二次触发 ApprovalHandler 挂起。
-// 与 per-call 的 ApprovalHandler 正交：仅当 context 中存在预批准且命中工具名时才生效，
-// 默认路径（context 无预批准）行为完全不变。
+// ResumeDeferredApproval 在续跑时把人类决策按「工具名 + 规范化入参哈希」注入 context，
+// 使编排层在重新执行被 defer 的工具且入参完全一致时原子单次消费该决策，而不再二次挂起；
+// 参数不匹配、哈希为空或重复调用均回退到常规 ApprovalHandler。
 
 type ctxKeyPreApproval struct{}
-
-// PreApprovalMap 预批准表：键为工具名，值为人类对该工具的决策。
-type PreApprovalMap map[string]ToolApprovalResult
 
 // WithPreApproval 返回一个携带预批准表的 context。
 func WithPreApproval(ctx context.Context, m PreApprovalMap) context.Context {
@@ -279,6 +275,8 @@ func OrchestrateGenerate(ctx context.Context, prov Provider, cfg *OrchestrateCon
 	}
 	defer endDeferralRun()
 
+	compat := CompatForModel(modelIDForParams(cfg.Params))
+
 	// Single-step fast path
 	if cfg.MaxSteps == 0 {
 		// No orchestration loop, so tool_search cannot be used and deferred
@@ -288,7 +286,17 @@ func OrchestrateGenerate(ctx context.Context, prov Provider, cfg *OrchestrateCon
 			cfg.Params.Tools = fullTools
 		}
 		cfg.Params.Messages = PatchToolCalls(cfg.Params.Messages)
+		baseTools := cfg.Params.Tools
+		cfg.Params.Tools = sanitizeToolsForModel(baseTools, compat, false)
 		result, err := prov.DoGenerate(ctx, cfg.Params)
+		if err != nil && compat.RetryOmitUnsupportedSchema && len(baseTools) > 0 && IsToolSchemaRejectedError(err) {
+			if logger := traceid.L(ctx); logger != nil {
+				logger.Warnw("tool schema rejected on generate, retrying once with validation keywords stripped",
+					"provider", prov.Name(), "model", modelIDForParams(cfg.Params))
+			}
+			cfg.Params.Tools = sanitizeToolsForModel(baseTools, compat, true)
+			result, err = prov.DoGenerate(ctx, cfg.Params)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -324,11 +332,12 @@ func OrchestrateGenerate(ctx context.Context, prov Provider, cfg *OrchestrateCon
 	ctx = WithLiveContext(ctx, live)
 
 	var (
-		totalUsage    Usage
-		lastResult    *GenerateResult
-		allSteps      []StepResult
-		allMessages   []Message
-		toolsExecuted bool
+		totalUsage     Usage
+		lastResult     *GenerateResult
+		allSteps       []StepResult
+		allMessages    []Message
+		toolsExecuted  bool
+		schemaStripped bool
 	)
 
 	loop := newLoopController(cfg.MaxSteps, cfg.HardMaxSteps)
@@ -358,6 +367,8 @@ func OrchestrateGenerate(ctx context.Context, prov Provider, cfg *OrchestrateCon
 			params.Tools = td.View()
 			viewGuard.check(ctx, step, params.Tools)
 		}
+		baseTools := params.Tools
+		params.Tools = sanitizeToolsForModel(baseTools, compat, schemaStripped)
 		// Re-apply cache breakpoints for the current message set (the
 		// last messages may have changed since the initial placement).
 		applyProviderCachePolicy(&params, prov.Name())
@@ -367,6 +378,15 @@ func OrchestrateGenerate(ctx context.Context, prov Provider, cfg *OrchestrateCon
 		}
 
 		result, err := prov.DoGenerate(ctx, params)
+		if err != nil && !schemaStripped && compat.RetryOmitUnsupportedSchema && len(baseTools) > 0 && IsToolSchemaRejectedError(err) {
+			schemaStripped = true
+			if logger := traceid.L(ctx); logger != nil {
+				logger.Warnw("tool schema rejected on generate step, retrying once with validation keywords stripped",
+					"provider", prov.Name(), "model", modelIDForParams(params), "step", step)
+			}
+			params.Tools = sanitizeToolsForModel(baseTools, compat, true)
+			result, err = prov.DoGenerate(ctx, params)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -623,6 +643,8 @@ func OrchestrateStream(ctx context.Context, prov Provider, cfg *OrchestrateConfi
 		cfg.Params.Tools = fullTools
 	}
 
+	compat := CompatForModel(modelIDForParams(cfg.Params))
+
 	// Single-step fast path
 	if cfg.MaxSteps == 0 {
 		// No orchestration loop, so tool_search cannot be used and deferred
@@ -632,7 +654,12 @@ func OrchestrateStream(ctx context.Context, prov Provider, cfg *OrchestrateConfi
 			cfg.Params.Tools = fullTools
 		}
 		cfg.Params.Messages = PatchToolCalls(cfg.Params.Messages)
+		baseTools := cfg.Params.Tools
+		cfg.Params.Tools = sanitizeToolsForModel(baseTools, compat, false)
 		endDeferralRun()
+		if compat.RetryOmitUnsupportedSchema && len(baseTools) > 0 {
+			return streamSingleStepWithSchemaRetry(ctx, prov, cfg.Params, baseTools, compat)
+		}
 		return prov.DoStream(ctx, cfg.Params)
 	}
 
@@ -665,6 +692,7 @@ func OrchestrateStream(ctx context.Context, prov Provider, cfg *OrchestrateConfi
 		var allSteps []StepResult
 		var allMessages []Message
 		toolsExecuted := false
+		schemaStripped := false
 
 		loop := newLoopController(cfg.MaxSteps, cfg.HardMaxSteps)
 		for step := 0; ; step++ {
@@ -702,17 +730,12 @@ func OrchestrateStream(ctx context.Context, prov Provider, cfg *OrchestrateConfi
 				params.Tools = td.View()
 				viewGuard.check(ctx, step, params.Tools)
 			}
+			baseTools := params.Tools
 			// Re-apply cache breakpoints for the current message set.
 			applyProviderCachePolicy(&params, prov.Name())
 			// Per-step tool_choice override (anti-hallucination gate, etc.).
 			if cfg.ToolChoiceForStep != nil {
 				params.ToolChoice = cfg.ToolChoiceForStep(step, toolsExecuted)
-			}
-
-			provSR, err := prov.DoStream(ctx, params)
-			if err != nil {
-				send(&ErrorPart{Error: errs.Wrapf(err, "llm: stream step %d", step)})
-				break
 			}
 
 			var (
@@ -722,59 +745,165 @@ func OrchestrateStream(ctx context.Context, prov Provider, cfg *OrchestrateConfi
 				stepToolCalls     []ToolCall
 				stepUsage         Usage
 				stepResponse      ResponseMetadata
-				stepRepGuard      = NewRepetitionGuard() // 每步独立检测器
-				stepRepCollapsed  bool                   // 仅记录一次截断，避免日志风暴
+				stepRepGuard      *RepetitionGuard
+				stepRepCollapsed  bool
+				streamFatal       bool
 			)
 
-			for part := range provSR.Stream {
-				switch p := part.(type) {
-				case *TextDeltaPart:
-					// 重复退化检测：增量检查，触发后丢弃本次及后续 delta，
-					// 不再累积、不再透传给消费方（subagent/llmroute 等）。
-					//
-					// 注意：此处用 continue 而非 break —— break 在 switch 内只跳出
-					// switch，会导致每个后续 delta 仍被 send 透传（截断失效）且重复
-					// 打 WARN（单日可达数万条日志风暴）。continue 会继续消费流直到
-					// provider 自然结束（收到 FinishPart），避免编排 goroutine 在
-					// 64 缓冲上阻塞，同时只打一条 WARN。
-					if p.Text != "" && !stepRepGuard.Feed(p.Text) {
-						if !stepRepCollapsed {
-							stepText = stepRepGuard.Text()
-							if logger := traceid.L(ctx); logger != nil {
-								logger.Warnw("repetition collapse in orchestrate stream step, truncating",
-									"step", step)
-							}
-							stepRepCollapsed = true
+			for attempt := 0; attempt < 2; attempt++ {
+				params.Tools = sanitizeToolsForModel(baseTools, compat, schemaStripped)
+				provSR, err := prov.DoStream(ctx, params)
+				if err != nil {
+					if !schemaStripped && compat.RetryOmitUnsupportedSchema && len(baseTools) > 0 && IsToolSchemaRejectedError(err) {
+						schemaStripped = true
+						if logger := traceid.L(ctx); logger != nil {
+							logger.Warnw("tool schema rejected on stream start, retrying once with validation keywords stripped",
+								"provider", prov.Name(), "model", modelIDForParams(params), "step", step)
 						}
 						continue
 					}
-					stepText += p.Text
-				case *ReasoningDeltaPart:
-					stepReasoning += p.Text
-				case *ReasoningEndPart:
-					if p.ProviderMetadata != nil {
-						stepReasoningMeta = p.ProviderMetadata
-					}
-				case *StreamToolCallPart:
-					stepToolCalls = append(stepToolCalls, ToolCall{
-						ToolCallID: p.ToolCallID,
-						ToolName:   p.ToolName,
-						Input:      p.Input,
-					})
-				case *FinishStepPart:
-					stepUsage = p.Usage
-					stepResponse = p.Response
-					lastFinishReason = p.FinishReason
-					lastRawFinishReason = p.RawFinishReason
-				case *FinishPart:
-					lastFinishReason = p.FinishReason
-					lastRawFinishReason = p.RawFinishReason
-					continue
-				}
-
-				if !send(part) {
+					send(&ErrorPart{Error: errs.Wrapf(err, "llm: stream step %d", step)})
+					streamFatal = true
 					break
 				}
+
+				stepText = ""
+				stepReasoning = ""
+				stepReasoningMeta = nil
+				stepToolCalls = nil
+				stepUsage = Usage{}
+				stepResponse = ResponseMetadata{}
+				stepRepGuard = NewRepetitionGuard() // 每步独立检测器
+				stepRepCollapsed = false            // 仅记录一次截断，避免日志风暴
+				stepEmitted := false
+				retrySchema := false
+				inBandFatal := false
+				prevFinishReason := lastFinishReason
+				prevRawFinishReason := lastRawFinishReason
+
+				// 在首包实际内容/工具调用产出前暂存生命周期包（StartPart / StartStepPart / 空 FinishStepPart）：
+				// 若首轮触发 1-shot schema 降级重试则直接丢弃暂存包，避免向消费方泄漏重复生命周期事件；
+				// 一旦确认产出内容或需透传真实错误，按原序刷出。
+				canRetrySchema := !schemaStripped && compat.RetryOmitUnsupportedSchema && len(baseTools) > 0
+				var bufferedPreParts []StreamPart
+				flushPreParts := func() bool {
+					for _, bp := range bufferedPreParts {
+						if !send(bp) {
+							bufferedPreParts = nil
+							return false
+						}
+					}
+					bufferedPreParts = nil
+					return true
+				}
+
+				for part := range provSR.Stream {
+					if retrySchema || inBandFatal {
+						// 排空原失败流避免 provider goroutine 阻塞，绝不向外转发残余片段或执行半截工具。
+						continue
+					}
+					switch p := part.(type) {
+					case *ErrorPart:
+						if !stepEmitted && canRetrySchema && IsToolSchemaRejectedError(p.Error) {
+							schemaStripped = true
+							retrySchema = true
+							bufferedPreParts = nil
+							lastFinishReason = prevFinishReason
+							lastRawFinishReason = prevRawFinishReason
+							stepUsage = Usage{}
+							stepResponse = ResponseMetadata{}
+							if logger := traceid.L(ctx); logger != nil {
+								logger.Warnw("tool schema rejected in stream step, retrying once with validation keywords stripped",
+									"provider", prov.Name(), "model", modelIDForParams(params), "step", step)
+							}
+							continue
+						}
+						// 非 schema 重试的流内错误属于致命终止：刷出前置生命周期包后转发 ErrorPart，
+						// 置 streamFatal=true 并排空底层流，绝不在错误后继续执行工具或追加伪造 StepResult。
+						if !flushPreParts() {
+							streamFatal = true
+							break
+						}
+						send(part)
+						streamFatal = true
+						inBandFatal = true
+						continue
+					case *TextDeltaPart:
+						// 重复退化检测：增量检查，触发后丢弃本次及后续 delta，
+						// 不再累积、不再透传给消费方（subagent/llmroute 等）。
+						//
+						// 注意：此处用 continue 而非 break —— break 在 switch 内只跳出
+						// switch，会导致每个后续 delta 仍被 send 透传（截断失效）且重复
+						// 打 WARN（单日可达数万条日志风暴）。continue 会继续消费流直到
+						// provider 自然结束（收到 FinishPart），避免编排 goroutine 在
+						// 64 缓冲上阻塞，同时只打一条 WARN。
+						if p.Text != "" && !stepRepGuard.Feed(p.Text) {
+							if !stepRepCollapsed {
+								stepText = stepRepGuard.Text()
+								if logger := traceid.L(ctx); logger != nil {
+									logger.Warnw("repetition collapse in orchestrate stream step, truncating",
+										"step", step)
+								}
+								stepRepCollapsed = true
+							}
+							continue
+						}
+						if p.Text != "" {
+							stepEmitted = true
+						}
+						stepText += p.Text
+					case *ReasoningDeltaPart:
+						if p.Text != "" {
+							stepEmitted = true
+						}
+						stepReasoning += p.Text
+					case *ReasoningEndPart:
+						if p.ProviderMetadata != nil {
+							stepReasoningMeta = p.ProviderMetadata
+						}
+					case *StreamToolCallPart:
+						stepEmitted = true
+						stepToolCalls = append(stepToolCalls, ToolCall{
+							ToolCallID:     p.ToolCallID,
+							ToolName:       p.ToolName,
+							Input:          p.Input,
+							RawArguments:   p.RawArguments,
+							ArgsParseError: p.ArgsParseError,
+						})
+					case *FinishStepPart:
+						stepUsage = p.Usage
+						stepResponse = p.Response
+						lastFinishReason = p.FinishReason
+						lastRawFinishReason = p.RawFinishReason
+					case *FinishPart:
+						lastFinishReason = p.FinishReason
+						lastRawFinishReason = p.RawFinishReason
+						continue
+					}
+
+					if !stepEmitted && canRetrySchema {
+						bufferedPreParts = append(bufferedPreParts, part)
+						continue
+					}
+					if len(bufferedPreParts) > 0 {
+						if !flushPreParts() {
+							break
+						}
+					}
+					if !send(part) {
+						break
+					}
+				}
+				if retrySchema {
+					continue
+				}
+				if !streamFatal && len(bufferedPreParts) > 0 {
+					_ = flushPreParts()
+				}
+				break
+			}
+			if streamFatal {
+				break
 			}
 
 			totalUsage.Add(&stepUsage)
@@ -1200,10 +1329,18 @@ func buildStepMessages(text, reasoning string, reasoningMeta map[string]any, too
 	}
 	for _, tc := range toolCalls {
 		// LLM 可能把从记忆/工具结果里读到的明文直接写进参数，回灌前统一遮蔽。
+		// 无参调用或参数解析失败时 tc.Input 可能为 nil 或 typed-nil map；统一回灌为 {}
+		// 避免下一轮向 OpenAI/Grok 发送 "null" 或向 Anthropic 省略 tool_use.input 导致 HTTP 400。
+		replayInput := tc.Input
+		if replayInput == nil {
+			replayInput = map[string]any{}
+		} else if m, ok := replayInput.(map[string]any); ok && m == nil {
+			replayInput = map[string]any{}
+		}
 		assistantParts = append(assistantParts, ToolCallPart{
 			ToolCallID: tc.ToolCallID,
 			ToolName:   tc.ToolName,
-			Input:      vault.RedactValue(tc.Input),
+			Input:      vault.RedactValue(replayInput),
 		})
 	}
 
@@ -1325,6 +1462,33 @@ func executeTools(
 			refused[i] = true
 			continue
 		}
+		// Malformed tool arguments: never execute or prompt for approval with
+		// silently nil/corrupted arguments. Redact raw input before truncating.
+		if tc.ArgsParseError != "" {
+			redactedRaw := secret.Default().Redact(tc.RawArguments)
+			snippet := truncateRunes(redactedRaw, maxToolArgRawSnippetRunes)
+			parseErr := fmt.Errorf("invalid JSON arguments for tool %q: %s (raw prefix: %q). Fix the JSON syntax and call the tool again with valid JSON arguments.",
+				tc.ToolName, secret.Default().Redact(tc.ArgsParseError), snippet)
+			resultText := ToolErrorText(parseErr)
+			if notice := guard.recordParseError(tc.ToolName); notice != "" {
+				resultText += "\n\n" + notice
+			}
+			if sendProgress != nil {
+				sendProgress(&StreamToolErrorPart{
+					ToolCallID: tc.ToolCallID,
+					ToolName:   tc.ToolName,
+					Error:      parseErr,
+				})
+			}
+			results[i] = ToolResultPart{
+				ToolCallID: tc.ToolCallID,
+				ToolName:   tc.ToolName,
+				Result:     resultText,
+				IsError:    true,
+			}
+			refused[i] = true
+			continue
+		}
 
 		if tool.RequireApproval {
 			if approvalHandler == nil {
@@ -1337,11 +1501,10 @@ func executeTools(
 				continue
 			}
 
-			// HITL 续跑：若 context 中携带针对该工具名的预批准，直接采用，
-			// 不再调用 ApprovalHandler（避免二次 defer 挂起）。默认路径无预批准，行为不变。
+			// HITL 续跑：若 context 中携带针对该工具名且规范化入参哈希一致的未消费预批准，
+			// 原子单次消费并采用该决策；参数不匹配、空哈希或已消费均回退到 ApprovalHandler。
 			if pre := PreApprovalFromContext(ctx); pre != nil {
-				if r, ok := pre[tc.ToolName]; ok {
-					approval := r
+				if approval, ok := pre.Consume(tc.ToolName, tc.Input); ok {
 					if approval.ToolName == "" {
 						approval.ToolName = tc.ToolName
 					}

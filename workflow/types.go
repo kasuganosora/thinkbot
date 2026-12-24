@@ -33,12 +33,14 @@ const (
 type WorkflowStatus string
 
 const (
-	WorkflowAnalyzing   WorkflowStatus = "analyzing"   // 正在分析需求、构建 DAG
-	WorkflowRunning     WorkflowStatus = "running"     // DAG 正在执行
-	WorkflowInterrupted WorkflowStatus = "interrupted" // 进程崩溃中断（等待恢复）
-	WorkflowCompleted   WorkflowStatus = "completed"   // 全部节点成功
-	WorkflowFailed      WorkflowStatus = "failed"      // 存在失败节点
-	WorkflowTerminated  WorkflowStatus = "terminated"  // 被手动终止
+	WorkflowAnalyzing     WorkflowStatus = "analyzing"      // 正在分析需求、构建 DAG
+	WorkflowRunning       WorkflowStatus = "running"        // DAG 正在执行
+	WorkflowPaused        WorkflowStatus = "paused"         // 被用户优雅暂停（等待恢复或重规划）
+	WorkflowAwaitingInput WorkflowStatus = "awaiting_input" // 节点主动提问，挂起等待用户补充输入
+	WorkflowInterrupted   WorkflowStatus = "interrupted"    // 进程崩溃中断（等待恢复）
+	WorkflowCompleted     WorkflowStatus = "completed"      // 全部节点成功
+	WorkflowFailed        WorkflowStatus = "failed"         // 存在失败节点
+	WorkflowTerminated    WorkflowStatus = "terminated"     // 被手动终止
 )
 
 // ============================================================================
@@ -74,6 +76,15 @@ type DAGNode struct {
 	// 空值 = full（不过滤），保持存量数据与未声明场景的行为不变。
 	// 非法值在分析期即报错、不静默降级——见 ParseToolProfile。
 	ToolProfile ToolProfile `json:"toolProfile,omitempty"`
+
+	// WriteScope 声明该写节点仅会修改的工作区相对目录/文件路径前缀列表（如 ["api/", "cmd/"]）。
+	// 写串行化开启时，互不重叠的 WriteScope 可并行执行；为空或包含逃逸路径（"." / ".." / "*"）
+	// 时自动退化为全局排他写锁。
+	WriteScope []string `json:"writeScope,omitempty"`
+
+	// Skills 声明该节点绑定的技能名列表（经 Analyzer 白名单过滤，最多 3 个）。
+	// 审查阶段会提取对应技能的 ## Verification 段落围栏注入 review user prompt。
+	Skills []string `json:"skills,omitempty"`
 
 	// Feedback 声明该节点 review 不通过时回退到的「上游节点」列表（目标模式闭环）。
 	// 仅当所属工作流开启 GoalMode 且本节点 Review=true 时生效。
@@ -123,6 +134,21 @@ type DAGNode struct {
 	// 存操作类型而非仅路径，是为了区分冲突的严重性——两个节点都「写」同一文件
 	// 与一个「删」另一个「读」，后者的损失不可逆，需要单独标出来。
 	WrittenOps map[string][]string `json:"writtenOps,omitempty"`
+
+	// InterruptedRuns 记录本节点在运行/审查期间被进程崩溃或终止打断的次数。
+	// 恢复或重跑时据此注入「先对账、再操作」提示，避免盲目重放有副作用的操作。
+	InterruptedRuns int `json:"interruptedRuns,omitempty"`
+
+	// InterruptedAt 最近一次检测到节点被中断并重置为 pending 的时刻。
+	InterruptedAt *time.Time `json:"interruptedAt,omitempty"`
+
+	// PriorWrites 节点被打断前已记录的工作区写操作快照（路径 → 操作类型列表），
+	// 用于恢复后的对账提示，独立于本轮继续累积的 WrittenOps。
+	PriorWrites map[string][]string `json:"priorWrites,omitempty"`
+
+	// TotalAttempts 跨崩溃恢复与整图 Resume 的累计执行尝试次数。
+	// 仅在用户显式发起单节点 ActionRetry 时清零，防止反复 Resume 陷入无限重跑死循环。
+	TotalAttempts int `json:"totalAttempts,omitempty"`
 }
 
 // ReviewRecord 记录一次 Review 的结果。
@@ -218,6 +244,47 @@ type Workflow struct {
 	// 保证同一工作流不会在每次部署后被反复注入（幂等）。
 	ContinuationRecoveries int `json:"continuationRecoveries,omitempty"`
 
+	// PlanPartial 标记本次工作流的 DAG 是在分析器末次尝试时从闭合 <result> 内的残缺 JSON
+	// 中部分挽救而来，可能缺失部分规划节点。透出给 StatusResult、Caveats 与续跑消息。
+	PlanPartial bool `json:"planPartial,omitempty"`
+
+	// Caveats 终态保留意见清单，由 Scheduler.computeFinalStatus 统一计算并覆盖写入，
+	// 汇总残缺规划、降级完成节点（partial/noop）、中断恢复节点与并发写冲突。
+	Caveats []string `json:"caveats,omitempty"`
+
+	// ResumeCount 记录该工作流被显式 Resume 的累计次数（用于观测与排障）。
+	ResumeCount int `json:"resumeCount,omitempty"`
+
+	// Revision 单调递增的持久化版本号，由 Repository.SaveWithOptions 在事务内维护。
+	Revision int64 `json:"revision,omitempty"`
+
+	// ConfigFingerprint 提交/恢复时生效引擎配置的 16 位 SHA-256 指纹
+	// （仅覆盖 Model / DefaultToolProfile / SerializeWrites / GoalMode，不含密钥或 URL）。
+	ConfigFingerprint string `json:"configFingerprint,omitempty"`
+
+	// ConfigChangedOnResume 标记工作流在 Resume / Recover 时检测到引擎配置漂移，
+	// 透出至 Caveats 供用户知悉。
+	ConfigChangedOnResume bool `json:"configChangedOnResume,omitempty"`
+
+	// SteerNotes 记录用户中途通过 Steer/Replan 追加的纠偏指示历史。
+	SteerNotes []string `json:"steerNotes,omitempty"`
+
+	// PendingInput 当工作流处于 WorkflowAwaitingInput 时记录挂起待答的用户提问。
+	PendingInput *WorkflowInputRequest `json:"pendingInput,omitempty"`
+
+	// PendingInputQueue 当多个并行在途节点在同一排空窗口内先后触发 ask_user_input 时，
+	// 暂存后续节点的挂起提问，避免丢弃并行节点的输入请求。
+	PendingInputQueue []*WorkflowInputRequest `json:"pendingInputQueue,omitempty"`
+
+	// UserAnswers 按节点归档用户历次对 ask_user_input 的回答，供恢复后的节点作为隔离数据消费。
+	UserAnswers []WorkflowUserAnswer `json:"userAnswers,omitempty"`
+
+	// AcceptanceCriteria GoalMode 下由分析器拆解的需求级验收清单（r1..rn，最多 8 条）。
+	AcceptanceCriteria []AcceptanceCriterion `json:"acceptanceCriteria,omitempty"`
+
+	// CriteriaVerdicts 最近一次终审节点产出的逐项验收判定与证据引用。
+	CriteriaVerdicts []CriterionVerdict `json:"criteriaVerdicts,omitempty"`
+
 	// Origin 提交工作流的那一轮对话的身份（平台 / 会话 / 用户）。续跑等由工作流触发的注入回合
 	// 按它做工具权限评估，拿到与原回合相同（且不超过）的工具，而不是以 "system" 身份只拿到
 	// 基础工具。为空（历史数据 / 非对话提交）时续跑回合保持旧行为。
@@ -232,6 +299,49 @@ type Workflow struct {
 	reverseAdj map[string][]string `json:"-"` // nodeID → 依赖该节点的节点列表（下游）
 	inDegree   map[string]int      `json:"-"` // nodeID → 入度（依赖数）
 	roots      []string            `json:"-"` // 入度为 0 的根节点
+}
+
+// AcceptanceCriterion 描述 GoalMode 下的一条需求级可验收条目（r1..rn）。
+type AcceptanceCriterion struct {
+	ID   string `json:"id"`
+	Text string `json:"text"`
+}
+
+// CriterionVerdict 描述终审节点对单条 AcceptanceCriterion 的验收结论与节点证据引用。
+type CriterionVerdict struct {
+	ID       string   `json:"id"`
+	Status   string   `json:"status"`             // "satisfied" | "unmet"
+	Evidence []string `json:"evidence,omitempty"` // 证明满足该条目的合法节点 ID 列表
+	Note     string   `json:"note,omitempty"`
+}
+
+// WorkflowInputOption 描述工作流提问的一个候选选项。
+type WorkflowInputOption struct {
+	ID          string `json:"id"`
+	Label       string `json:"label"`
+	Description string `json:"description,omitempty"`
+}
+
+// WorkflowInputRequest 描述工作流节点触发 ask_user_input 后等待用户回答的挂起请求。
+type WorkflowInputRequest struct {
+	QuestionID  string                `json:"questionId"`
+	NodeID      string                `json:"nodeId"`
+	NodeName    string                `json:"nodeName,omitempty"`
+	Question    string                `json:"question"`
+	Options     []WorkflowInputOption `json:"options,omitempty"`
+	InputHint   string                `json:"inputHint,omitempty"`
+	RequestedAt time.Time             `json:"requestedAt"`
+}
+
+// WorkflowUserAnswer 归档用户对某个工作流节点提问的回答。
+type WorkflowUserAnswer struct {
+	QuestionID string    `json:"questionId"`
+	NodeID     string    `json:"nodeId"`
+	Question   string    `json:"question"`
+	Selected   []string  `json:"selected,omitempty"`
+	FreeText   string    `json:"freeText,omitempty"`
+	Via        string    `json:"via,omitempty"`
+	AnsweredAt time.Time `json:"answeredAt"`
 }
 
 // Origin 记录提交工作流的对话回合身份，字段与 tools.ToolSessionContext 的权限维度对应。
@@ -372,25 +482,40 @@ type NodeFlat struct {
 	OutcomeReason string `json:"outcomeReason,omitempty"`
 	// ToolProfile 节点工具档位，供前端展示权限面。空值等价 full。
 	ToolProfile string `json:"toolProfile,omitempty"`
+	// WriteScope 写节点声明的目录/路径前缀列表。
+	WriteScope []string `json:"writeScope,omitempty"`
+	// Skills 节点绑定的技能名列表。
+	Skills []string `json:"skills,omitempty"`
+	// InterruptedRuns 节点被崩溃或终止打断的次数。
+	InterruptedRuns int `json:"interruptedRuns,omitempty"`
+	// InterruptedAt 最近一次中断时刻。
+	InterruptedAt *time.Time `json:"interruptedAt,omitempty"`
+	// TotalAttempts 跨恢复的累计执行尝试次数。
+	TotalAttempts int `json:"totalAttempts,omitempty"`
 }
 
 // ToFlat 将 DAGNode 转为精简的 NodeFlat 视图。
 func (n *DAGNode) ToFlat() NodeFlat {
 	return NodeFlat{
-		ID:             n.ID,
-		Name:           n.Name,
-		Status:         n.Status,
-		Task:           n.Task,
-		Result:         n.Result,
-		Error:          n.Error,
-		Dependencies:   n.Dependencies,
-		Review:         n.Review,
-		RetryCount:     n.RetryCount,
-		IterationCount: n.IterationCount,
-		StartedAt:      n.StartedAt,
-		CompletedAt:    n.CompletedAt,
-		Outcome:        n.Outcome.String(),
-		OutcomeReason:  n.OutcomeReason,
-		ToolProfile:    string(n.ToolProfile),
+		ID:              n.ID,
+		Name:            n.Name,
+		Status:          n.Status,
+		Task:            n.Task,
+		Result:          n.Result,
+		Error:           n.Error,
+		Dependencies:    n.Dependencies,
+		Review:          n.Review,
+		RetryCount:      n.RetryCount,
+		IterationCount:  n.IterationCount,
+		StartedAt:       n.StartedAt,
+		CompletedAt:     n.CompletedAt,
+		Outcome:         n.Outcome.String(),
+		OutcomeReason:   n.OutcomeReason,
+		ToolProfile:     string(n.ToolProfile),
+		WriteScope:      append([]string(nil), n.WriteScope...),
+		Skills:          append([]string(nil), n.Skills...),
+		InterruptedRuns: n.InterruptedRuns,
+		InterruptedAt:   n.InterruptedAt,
+		TotalAttempts:   n.TotalAttempts,
 	}
 }

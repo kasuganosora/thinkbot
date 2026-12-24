@@ -437,6 +437,9 @@ func grokErrorToLLMError(apiErr *APIError, statusCode int) *llm.LLMError {
 	reason := llm.ClassifyProviderErrorReason(typ, code, statusCode)
 	err := llm.NewLLMError(reason, "grok", llm.SafeProviderMessage(reason, statusCode, code))
 	err.SafeDetail = llm.FormatSafeErrorDetail(typ, code, param)
+	if apiErr != nil {
+		err.ToolSchemaRejected = llm.DetectToolSchemaRejection(statusCode, llm.ProviderErrorFields{Type: typ, Code: code, Param: param}, []byte(apiErr.Message))
+	}
 	return err
 }
 

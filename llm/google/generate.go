@@ -270,16 +270,17 @@ func parseStreamChunk(event httputil.SSEEvent) (GenerateContentResponse, error) 
 // parseAPIError 尝试从 HTTP 响应中提取 Google API 错误，并包装为 llm.LLMError。
 func parseAPIError(resp *httputil.Response, httpErr error) error {
 	if resp != nil && resp.StatusCode >= 400 {
-		var errResp ErrorResponse
-		if json.Unmarshal(resp.Body, &errResp) == nil && errResp.Error != nil && errResp.Error.Message != "" {
-			return googleErrorToLLMError(errResp.Error)
+		if apiErr := extractGoogleAPIError(resp.Body); apiErr != nil {
+			return googleErrorToLLMError(apiErr, resp.StatusCode, resp.Body)
 		}
-		return llm.NewLLMError(
+		le := llm.NewLLMError(
 			googleStatusToReason(""),
 			"google",
 			fmt.Sprintf("HTTP %d", resp.StatusCode),
 			llm.WithCause(httpErr),
 		)
+		le.ToolSchemaRejected = llm.DetectToolSchemaRejection(resp.StatusCode, llm.ProviderErrorFields{}, resp.Body)
+		return le
 	}
 	if httpErr != nil {
 		return llm.NewLLMError(llm.ErrorReasonTransport, "google", httpErr.Error(), llm.WithCause(httpErr))
@@ -291,21 +292,53 @@ func parseAPIError(resp *httputil.Response, httpErr error) error {
 func parseStreamAPIError(err error) error {
 	var streamErr *httputil.StreamHTTPError
 	if errors.As(err, &streamErr) && streamErr.StatusCode >= 400 {
-		var errResp ErrorResponse
-		if jsonErr := json.Unmarshal(streamErr.Body, &errResp); jsonErr == nil && errResp.Error != nil && errResp.Error.Message != "" {
-			return googleErrorToLLMError(errResp.Error)
+		if apiErr := extractGoogleAPIError(streamErr.Body); apiErr != nil {
+			return googleErrorToLLMError(apiErr, streamErr.StatusCode, streamErr.Body)
 		}
+		le := llm.NewLLMError(
+			googleStatusToReason(""),
+			"google",
+			fmt.Sprintf("HTTP %d", streamErr.StatusCode),
+			llm.WithCause(streamErr),
+		)
+		le.ToolSchemaRejected = llm.DetectToolSchemaRejection(streamErr.StatusCode, llm.ProviderErrorFields{}, streamErr.Body)
+		return le
 	}
 	return err
 }
 
-func googleErrorToLLMError(apiErr *APIError) *llm.LLMError {
-	return llm.NewLLMError(
+func extractGoogleAPIError(body []byte) *APIError {
+	var errResp ErrorResponse
+	if json.Unmarshal(body, &errResp) == nil && errResp.Error != nil && errResp.Error.Message != "" {
+		return errResp.Error
+	}
+	var arrResp []ErrorResponse
+	if json.Unmarshal(body, &arrResp) == nil && len(arrResp) > 0 && arrResp[0].Error != nil && arrResp[0].Error.Message != "" {
+		return arrResp[0].Error
+	}
+	return nil
+}
+
+func googleErrorToLLMError(apiErr *APIError, fallbackStatus int, rawBody []byte) *llm.LLMError {
+	le := llm.NewLLMError(
 		googleStatusToReason(apiErr.Status),
 		"google",
 		apiErr.Message,
 		llm.WithCause(apiErr),
 	)
+	statusCode := apiErr.Code
+	if statusCode == 0 {
+		statusCode = fallbackStatus
+	}
+	if statusCode == 0 && apiErr.Status == "INVALID_ARGUMENT" {
+		statusCode = 400
+	}
+	probeBody := rawBody
+	if len(probeBody) == 0 {
+		probeBody = []byte(apiErr.Message)
+	}
+	le.ToolSchemaRejected = llm.DetectToolSchemaRejection(statusCode, llm.ProviderErrorFields{Type: apiErr.Status}, probeBody)
+	return le
 }
 
 func googleStatusToReason(status string) llm.ErrorReason {

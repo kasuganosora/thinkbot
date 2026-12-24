@@ -57,6 +57,30 @@ func TestWorkflowContinuationText(t *testing.T) {
 		!strings.Contains(txt, "do NOT claim the task is completed") {
 		t.Fatalf("failed text: %s", txt)
 	}
+	partial := &workflow.Workflow{ID: "wf-part", Status: workflow.WorkflowCompleted, Requirement: "do it", PlanPartial: true,
+		Nodes: []*workflow.DAGNode{{ID: "n1", Status: workflow.NodeCompleted}}}
+	if ptxt := workflowContinuationText(partial); !strings.Contains(ptxt, "partially salvaged") {
+		t.Fatalf("partial plan text should include warning: %s", ptxt)
+	}
+	withCaveats := &workflow.Workflow{
+		ID:          "wf-cav",
+		Status:      workflow.WorkflowCompleted,
+		Requirement: "do it",
+		PlanPartial: true,
+		Caveats: []string{
+			"plan_partial: the workflow DAG was partially salvaged from truncated analyzer output",
+			"degraded_node(n1): completed with outcome=partial (half done)",
+			"write_conflict(destructive): path \"a.go\" modified concurrently by nodes [n1, n2]",
+		},
+		Nodes: []*workflow.DAGNode{{ID: "n1", Status: workflow.NodeCompleted}},
+	}
+	ctxt := workflowContinuationText(withCaveats)
+	if !strings.Contains(ctxt, "Caveats") || !strings.Contains(ctxt, "degraded_node(n1)") || !strings.Contains(ctxt, "write_conflict(destructive)") {
+		t.Fatalf("caveats missing from continuation text: %s", ctxt)
+	}
+	if strings.Count(ctxt, "partially salvaged") != 1 {
+		t.Fatalf("plan_partial caveat should not be duplicated when Caveats is populated: %s", ctxt)
+	}
 }
 
 func TestContinuationIdentity(t *testing.T) {

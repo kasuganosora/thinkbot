@@ -20,6 +20,7 @@ import (
 	"github.com/kasuganosora/thinkbot/auth"
 	"github.com/kasuganosora/thinkbot/config"
 	"github.com/kasuganosora/thinkbot/identity"
+	"github.com/kasuganosora/thinkbot/internal/interaction"
 	"github.com/kasuganosora/thinkbot/llm"
 	"github.com/kasuganosora/thinkbot/skill"
 	"github.com/kasuganosora/thinkbot/stats"
@@ -142,6 +143,17 @@ func newChatHistoryService(lc fx.Lifecycle, db *gorm.DB, logger *zap.SugaredLogg
 				s.logger.Warnw("failed to clear stale streaming flags", "err", err)
 			} else if n > 0 {
 				s.logger.Infow("cleared stale streaming assistant messages", "count", n)
+			}
+			// 挂载交互提问 SQLite 存储并恢复重启前未过期的 pending 问题（已过期原子置 timeout）。
+			if db != nil {
+				if istore, err := interaction.NewGORMStore(db); err != nil {
+					s.logger.Warnw("failed to initialize interaction persistence store", "err", err)
+				} else if restored, expired, err := interaction.Default().SetStore(istore); err != nil {
+					s.logger.Warnw("failed to restore pending interaction questions", "err", err)
+				} else if restored > 0 || expired > 0 {
+					s.logger.Infow("restored interaction questions on startup",
+						"restored", restored, "expired", expired)
+				}
 			}
 			return nil
 		},

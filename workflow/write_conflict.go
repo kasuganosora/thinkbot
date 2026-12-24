@@ -1,11 +1,35 @@
 package workflow
 
 import (
+	"context"
 	"sort"
 	"sync"
+	"time"
 
 	"github.com/kasuganosora/thinkbot/llm"
 )
+
+// writeFlushDebounce 是工作区写操作防抖落盘间隔，用于在节点运行期间及时持久化
+// 4 个文件工具的写入记录、缩窄崩溃丢记录的窗口（sandbox_exec/run_code 仍不记写入）。
+// 定义为 var 便于单测缩短等待时间。
+var writeFlushDebounce = time.Second
+
+type writeFlushHookCtxKey struct{}
+
+// writeFlushHook 接收增量写操作（仅本次自上次落盘以来的新增记录）并由 Scheduler 持锁合并落盘。
+type writeFlushHook func(delta map[string][]string)
+
+func withWriteFlushHook(ctx context.Context, fn writeFlushHook) context.Context {
+	if fn == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, writeFlushHookCtxKey{}, fn)
+}
+
+func writeFlushHookFromContext(ctx context.Context) writeFlushHook {
+	fn, _ := ctx.Value(writeFlushHookCtxKey{}).(writeFlushHook)
+	return fn
+}
 
 // ============================================================================
 // 并发写冲突检测
@@ -27,15 +51,39 @@ import (
 // 实现 llm.PathRecorder，通过 ctx 注入给 sandbox 的写类工具。
 // 必须线程安全：节点内部的多步编排可能并发调工具。
 type writeRecorder struct {
-	mu     sync.Mutex
-	byPath map[string][]string // path → 操作列表
-	order  []string            // 保持首次出现顺序，便于输出稳定
+	mu       sync.Mutex
+	byPath   map[string][]string // path → 操作列表
+	order    []string            // 保持首次出现顺序，便于输出稳定
+	synced   map[string]int      // path → 已通过 drainUnsynced 同步走的条数，避免重复计数
+	onFlush  writeFlushHook
+	debounce time.Duration
+	timer    *time.Timer
+	closed   bool
+
+	// flushMu 串行化后台防抖 flush 与结束时的 closeAndDrain，确保 closeAndDrain 返回后
+	// 不会再有延迟回调触发 onFlush。
+	flushMu sync.Mutex
 }
 
 var _ llm.PathRecorder = (*writeRecorder)(nil)
 
 func newWriteRecorder() *writeRecorder {
-	return &writeRecorder{byPath: make(map[string][]string)}
+	return &writeRecorder{
+		byPath: make(map[string][]string),
+		synced: make(map[string]int),
+	}
+}
+
+func newWriteRecorderWithFlush(onFlush writeFlushHook, debounce time.Duration) *writeRecorder {
+	if debounce <= 0 {
+		debounce = writeFlushDebounce
+	}
+	return &writeRecorder{
+		byPath:   make(map[string][]string),
+		synced:   make(map[string]int),
+		onFlush:  onFlush,
+		debounce: debounce,
+	}
 }
 
 // RecordWrite 实现 llm.PathRecorder。
@@ -49,6 +97,66 @@ func (r *writeRecorder) RecordWrite(path string, op string) {
 		r.order = append(r.order, path)
 	}
 	r.byPath[path] = append(r.byPath[path], op)
+	if r.onFlush != nil && !r.closed && r.timer == nil {
+		r.timer = time.AfterFunc(r.debounce, r.flush)
+	}
+}
+
+// drainUnsyncedLocked 提取尚未同步的新增写操作并推进游标。调用方必须持有 r.mu。
+func (r *writeRecorder) drainUnsyncedLocked() map[string][]string {
+	var delta map[string][]string
+	for _, p := range r.order {
+		ops := r.byPath[p]
+		start := r.synced[p]
+		if start >= len(ops) {
+			continue
+		}
+		if delta == nil {
+			delta = make(map[string][]string)
+		}
+		delta[p] = append([]string(nil), ops[start:]...)
+		r.synced[p] = len(ops)
+	}
+	return delta
+}
+
+// flush 由防抖定时器触发，把未同步的增量写操作交给 onFlush 落盘。
+func (r *writeRecorder) flush() {
+	r.flushMu.Lock()
+	defer r.flushMu.Unlock()
+
+	r.mu.Lock()
+	r.timer = nil
+	if r.closed || r.onFlush == nil {
+		r.mu.Unlock()
+		return
+	}
+	delta := r.drainUnsyncedLocked()
+	fn := r.onFlush
+	r.mu.Unlock()
+
+	if len(delta) > 0 {
+		fn(delta)
+	}
+}
+
+// closeAndDrain 停止防抖定时器，等待任何正在执行的 flush 结束，并返回剩余未同步的增量写操作。
+func (r *writeRecorder) closeAndDrain() map[string][]string {
+	r.mu.Lock()
+	r.closed = true
+	if r.timer != nil {
+		r.timer.Stop()
+		r.timer = nil
+	}
+	r.mu.Unlock()
+
+	// 等待可能已在运行的 flush() 退出，之后不再有并发回调。
+	r.flushMu.Lock()
+	defer r.flushMu.Unlock()
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.drainUnsyncedLocked()
 }
 
 // ops 返回本次执行写过的路径及其操作类型（拷贝，调用方可安全持有）。
