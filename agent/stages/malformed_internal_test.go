@@ -85,10 +85,10 @@ func TestExtractPublicReply_LooseInternal(t *testing.T) {
 		input string
 		want  string
 	}{
-		{"screenshot with no public tag fails closed", screenshotLeak, ""},
+		{"screenshot with no public tag keeps trailing bare text", screenshotLeak, screenshotPublic},
 		{"loose open no close fails closed", "<internal这是不该发出去的内心独白，后面也没有公开标签。", ""},
-		{"loose open proper close fails closed", "<internal秘密</internal>可见但不该整段发出", ""},
-		{"well-formed internal still fails closed", "<internal>秘密</internal>可见但不该整段发出", ""},
+		{"loose open proper close keeps trailing bare text", "<internal秘密</internal>可见文本应当保留", "可见文本应当保留"},
+		{"well-formed internal keeps trailing bare text", "<internal>秘密</internal>可见文本应当保留", "可见文本应当保留"},
 		{"screenshot inside public keeps the reply", "<public>" + screenshotLeak + "</public>", screenshotPublic},
 		{"loose internal then a real public block", screenshotLeak + "<public>另起一段。</public>", "另起一段。"},
 		{"public nested inside loose internal is not extracted", "<internal秘密<public>不该出</public>/internal<public>该出</public>", "该出"},
@@ -156,12 +156,13 @@ func TestOutputCleanStream_MalformedInternalScreenshot(t *testing.T) {
 	}
 
 	// 单次 Feed 就超过伪标签放行上限：缺 '>' 的 `<internal` 不能被当成普通文本吐出。
+	// 闭合后的标签外正文可以在 Flush 时按路径 2 补发，但心里话本身不得出现。
 	f := NewOutputCleanStreamFilter(true)
 	if got := f.Feed(screenshotLeak); leakedMalformedPrivate(got) || got != "" {
 		t.Fatalf("feed leaked %q", got)
 	}
-	if got := f.Flush(); leakedMalformedPrivate(got) || got != "" {
-		t.Fatalf("flush leaked %q", got)
+	if got := f.Flush(); leakedMalformedPrivate(got) || got != screenshotPublic {
+		t.Fatalf("flush = %q, want trailing public text", got)
 	}
 
 	// 开标签、闭标签各自被切开。
@@ -171,7 +172,7 @@ func TestOutputCleanStream_MalformedInternalScreenshot(t *testing.T) {
 		streamed += g.Feed(c)
 	}
 	streamed += g.Flush()
-	if streamed != "" || leakedMalformedPrivate(streamed) {
-		t.Fatalf("cross-chunk leaked %q", streamed)
+	if streamed != screenshotPublic || leakedMalformedPrivate(streamed) {
+		t.Fatalf("cross-chunk = %q, want trailing public text", streamed)
 	}
 }

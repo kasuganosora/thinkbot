@@ -471,7 +471,7 @@ After your reply text, you MUST append EXACTLY ONE control line as the final out
 Rules:
 - The control line is MANDATORY. If it is missing or malformed, NOTHING will be posted (fail-closed).
 - WRAP ALL private reasoning (judgments, complaints, internal notes, "what I really think") in <internal>...</internal> tags. NEVER write private thoughts as bare text outside tags.
-- You MUST wrap the public reply in <public>...</public> tags. IMPORTANT: if your output contains <internal> private tags but NO <public> block, NOTHING is posted (the whole reply is dropped, fail-closed). So whenever you have private thoughts, you MUST also emit a <public> block for anything you actually want to say.
+- You MUST wrap the public reply in <public>...</public> tags. Content inside <internal> is never posted. If every <internal> block is properly closed, user-facing text outside those blocks may still be posted when send:true; an unclosed <internal> drops the whole reply. Prefer wrapping anything the user should see in <public>.
 - Emit each tag EXACTLY ONCE per block and always close it: write <public>text</public>, never <public><public>text</public> and never leave a tag unclosed.
 - A reply with no tags at all is also fine: when send:true, the plain text is posted (subject to the control block above).
 - When send:false, do NOT narrate "I won't reply" as a public message — just set send:false. Any text before the control line (inside or outside tags) is treated as a private note and will NOT be posted.
@@ -683,8 +683,9 @@ func looksLikePrivateTrailing(s string) bool {
 //     <public>、真正答复写在标签外——2026-10-06 Telegram 事故）。一轮回复跨多个工具
 //     步骤时会有多个区块（如第 1 步的过场话 + 最后一步的真正答复）：按顺序保留每个
 //     非空区块、用空行连接，只丢弃与已保留区块近乎相同的重复区块（见 public_blocks.go）；
-//  2. 含 <internal> 但无 <public> → 返回空（整段 fail-closed 不发——既然暴露了私密意图
-//     又没给公开出口，连 internal 之外的文本也不该带出）；
+//  2. 含已闭合的 <internal> 但无 <public> → 剥掉全部 internal 区块，保留标签外的
+//     实质裸文本（多步工具回合里模型常把开场白和最终总结写成裸文本）。纯 internal、
+//     或任一 internal 未闭合 → 仍返回空（fail-closed，心里话绝不外发）；
 //  3. 纯文本（无任何标签）→ 原样返回，由上层 control 块决定（send:true 发全文）。
 //
 // 无论哪条路径，私有标签（心里话）都不会进入出站 payload。
@@ -733,10 +734,27 @@ func extractPublicReplyDetailed(clean string) (text string, trailingLen int, ado
 		}
 		return kept.join(), trailingLen, adopted
 	}
-	// 路径 2：含 `<internal` 私密标签（`>` 可缺）却没给 <public> 公开出口 → 整段不发。
-	// 宽松开标签与 StripInternalTags 同一判定，避免缺 '>' 时掉进路径 3 把心里话原文发出去。
+	// 路径 2：含 `<internal` 私密标签（`>` 可缺）但没有 <public>。
+	// 未闭合（含缺 '>' 且收到流尾）→ 整段不发，避免心里话边界不明时漏出。
+	// 全部闭合 → 丢掉 internal 内文，按出现顺序保留标签外的实质裸文本；多段用空行连接。
+	// 标签外文本走与 </public> trailing 相同的 looksLikePrivateTrailing 闸门。
 	if memory.IndexLooseInternalOpen(clean) >= 0 {
-		return "", 0, false
+		if hasUnclosedInternal(clean) {
+			return "", 0, false
+		}
+		var kept publicBlockSet
+		for _, seg := range bareSegmentsOutsideInternal(clean) {
+			raw := stripReplyControlSuffix(seg)
+			if memory.HasUnclosedMalformedInternal(raw) {
+				return "", 0, false
+			}
+			c := cleanPublicBlock(raw)
+			if c == "" || !significantTrailingPublic(c) || kept.isDuplicate(c) {
+				continue
+			}
+			kept.add(c)
+		}
+		return kept.join(), 0, false
 	}
 	// 路径 3：纯文本（无标签）→ 仍有概率含模型偶发的畸形标签（如 /public>）或 HTML，
 	// 以及未打标签的内心思考（裸思考）。裸思考若原样出站会暴露内部推理、显得模型退化，
@@ -1028,7 +1046,8 @@ type LLMConfig struct {
 	// 标签协议（replyControlInstruction）：所有私有心里话必须包进 <internal>...</internal>，
 	// 公开回复可包进 <public>...</public>。出站时门控按三态提取（见 extractPublicReply）：
 	//   - 有 <public> → 只发其内文；
-	//   - 含 <internal> 但无 <public> → 整段不发（<internal> 是强私密信号，无公开出口即沉）；
+	//   - 含已闭合 <internal> 但无 <public> → 剥掉心里话，保留标签外实质裸文本；
+	//     纯 <internal> 或未闭合 <internal> 仍整段不发；
 	//   - 纯文本无标签 → send:true 发全文。
 	// 既防泄漏又不吞真实回复，仅对显式开启的 bot 生效。
 	RequireReplyControl bool
@@ -2189,8 +2208,8 @@ func (s *LLMStage) Process(ctx context.Context, env *core.Envelope) (*core.Envel
 				replyText = s.regenerateDirectReply(ctx, cfg, env)
 			}
 			if strings.TrimSpace(replyText) == "" {
-				// send:true 但提取不到公开内容：模型只写了 <internal>（忘了 <public>），
-				// 或正文确实为空。两种情况都不应外发（fail-closed，绝不泄漏私密）。
+				// send:true 但提取不到公开内容：模型只写了 <internal>、internal 未闭合，
+				// 或正文确实为空。这些情况都不应外发（fail-closed，绝不泄漏私密）。
 				span.SetAttributes(attribute.Bool("reply.internal_only_no_public", true))
 				logger.Infow("reply suppressed: send:true but no public content (internal-only or empty)",
 					"message_id", env.Message.ID)

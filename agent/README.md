@@ -978,7 +978,7 @@ stage := stages.NewLLMStage("llm", provider, stages.LLMConfig{
 
 1. **抑制裁决**：上游 `KVSuppressReply` 命中时默认不出站（结果仍写 `llm.result` 供记忆）。硬权限门（`passive_mode_unmentioned`、`unanswered_outreach`、`reaction_notification`、`target_is_pure_renote` 等，见 `core.IsHardSuppressReason`）不可被模型覆盖；软门（节奏/engagement）在 1:1 私聊一律放行，非私聊可被模型显式 `send:true` 覆盖
 2. **清洗**：`memory.StripThinking`（剥 `<think>/<thinking>` 内联思考）→ `StripInternalState`（剥记忆用量指标）→ `StripContextMarkers`（剥 `[Reply to ...]` 等注入标记）
-3. **REPLY_CONTROL 门控**（`RequireReplyControl=true` 时）：解析结尾 `@@REPLY_CONTROL@@{"send":bool}` 控制块。缺块/解析失败/`send:false` → 不出站（fail-closed）；例外：正文含显式 `<public>` 块时按其内文降级出站，1:1 私聊反转为 fail-open（提取不到可发内容才静默）。`extractPublicReply` 三态：有 `<public>` 只发内文；有 `<internal>` 无 `<public>` 整段不发；纯文本经裸思考检测后发全文
+3. **REPLY_CONTROL 门控**（`RequireReplyControl=true` 时）：解析结尾 `@@REPLY_CONTROL@@{"send":bool}` 控制块。缺块/解析失败/`send:false` → 不出站（fail-closed）；例外：正文含显式 `<public>` 块时按其内文降级出站，1:1 私聊反转为 fail-open（提取不到可发内容才静默）。`extractPublicReply` 三态：有 `<public>` 只发内文；有已闭合 `<internal>` 无 `<public>` 时剥掉心里话并保留标签外裸文本，纯 `<internal>` 或未闭合 `<internal>` 整段不发；纯文本经裸思考检测后发全文
 4. **裸思考泄漏检测（fail-closed）**：模型偶发把未打标签的内心独白/规划枚举当纯文本输出，`looksLikeInternalThinking` 命中三类高置信信号（`@@REPLY_CONTROL@@` 协议标记残片、`send true/false` 协议动词残片、第一人称内心动词 + `Options:/My plan/Step N` 同段）即返回空、绝不外发；宁可少发一条回复，不把内部推理发给用户
 5. 清洗后为空 → 跳过发送（仅 trace）
 
