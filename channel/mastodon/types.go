@@ -144,8 +144,8 @@ type Status struct {
 }
 
 // IsPureReblog reports whether the status is a plain boost (reblog wrapper with
-// no own content). Unlike Misskey, Mastodon *does* allow replying to a boost,
-// so this is informational only — no reply suppression is applied.
+// no own content). Mastodon allows replying to a boost, but handleStatus still
+// suppresses proactive replies to timeline pure boosts by default.
 func (s *Status) IsPureReblog() bool {
 	return s != nil && s.Reblog != nil && htmlToText(s.Content) == ""
 }
