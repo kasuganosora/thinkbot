@@ -903,6 +903,13 @@ func (c *MastodonChannel) handleStatus(ctx context.Context, st *Status, eventTyp
 	// 构建回复/转发上下文，让 Bot 能看到用户回复了什么或转发了什么
 	text = c.statusContext(ctx, st, text, reblogFallback)
 
+	// A pure boost carries no words of its own, so the fallback text above is
+	// the boosted author's post. Label it explicitly so the booster is never
+	// presented as the author of that text.
+	if reblogFallback && st.Reblog != nil {
+		text = fmt.Sprintf("[Boost from %s: %s]", st.Reblog.Account.handle(), text)
+	}
+
 	handle := st.Account.handle()
 	displayName := st.Account.DisplayName
 	if displayName == "" {
@@ -915,9 +922,9 @@ func (c *MastodonChannel) handleStatus(ctx context.Context, st *Status, eventTyp
 	}
 
 	statusType := classifyStatus(st)
-	// 纯 boost 标记：Mastodon **允许**回复 boost（与 Misskey 的
-	// CANNOT_REPLY_TO_A_PURE_RENOTE 不同），故这里只作信息记录，
-	// 不写 core.MetaIsPureRenote、不触发硬抑制。
+	// Pure boost marker. Mastodon allows replying to a boost, but a timeline
+	// pure boost is still suppressed by default (see below) so the bot does not
+	// proactively reply to someone who only re-shared another author's post.
 	isPureReblog := st.IsPureReblog()
 
 	var reblogID string
@@ -937,9 +944,17 @@ func (c *MastodonChannel) handleStatus(ctx context.Context, st *Status, eventTyp
 		"display_name": displayName,
 		"status_type":  statusType,
 		"channel_type": "mastodon", // Channel 类型，供 ToolSessionContext 使用
-		// 纯 boost 只作信息记录：Mastodon 允许回复 boost，
-		// 不写 core.MetaIsPureRenote（那是 Misskey 的硬抑制标记）。
+		// Informational marker for every pure boost; timeline suppression is
+		// applied separately via core.MetaIsPureRenote below.
 		"is_pure_reblog": isPureReblog,
+	}
+	// Pure boosts seen on the timeline are suppressed by default, aligned with
+	// the Misskey pure-renote policy: the booster wrote nothing, so a proactive
+	// reply would address someone who did not say anything. Mention
+	// notifications and direct messages are left untouched. The shared
+	// pure-renote enricher turns this flag into a hard reply suppression.
+	if isPureReblog && eventType == "timeline" && !mentioned {
+		metadata[core.MetaIsPureRenote] = true
 	}
 	if secretCandidate != "" {
 		metadata[core.MetaSecretCandidate] = secretCandidate
